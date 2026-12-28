@@ -2,6 +2,11 @@ LOAD 'credcheck';
 
 -- The superuser running the tests is not necessarily named postgres.
 SELECT current_user AS superuser \gset
+-- Greengage: let the roles of the test connect through the Unix socket
+-- start_ignore
+\! sed -i -e '1i local all issue90,issue105,issue93 trust # credcheck test' -e '/ # credcheck test$/d' "$(psql -At -c 'SHOW hba_file' postgres)"
+\! gpstop -u
+-- end_ignore
 
 SET credcheck.password_min_length = 8;
 
@@ -14,8 +19,9 @@ SET credcheck.disallow_change_password TO on;
 ALTER USER issue89 PASSWORD 'Iss89NewWORD!';          -- error
 ALTER USER issue89 PASSWORD NULL;                     -- error, also a change
 ALTER USER issue89 CONNECTION LIMIT 5;                -- allowed
-ALTER USER issue89 BYPASSRLS;                         -- allowed
-SELECT rolconnlimit, rolbypassrls FROM pg_roles WHERE rolname = 'issue89';
+-- Greengage: BYPASSRLS appeared in Postgres 9.5
+ALTER USER issue89 CREATEDB;                          -- allowed
+SELECT rolconnlimit, rolcreatedb FROM pg_roles WHERE rolname = 'issue89';
 RESET credcheck.disallow_change_password;
 DROP USER issue89;
 
@@ -48,7 +54,7 @@ ALTER USER issue90 PASSWORD 'Iss90Changed1!';         -- the real change
 SELECT 1 AS after_password_change;
 \c - :superuser
 SELECT count(*) FROM pg_catalog.pg_db_role_setting
-  WHERE setrole = 'issue90'::regrole
+  WHERE setrole = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'issue90')
     AND 'credcheck_internal.force_change_password=true' = ANY(setconfig);
 DROP USER issue90;
 DROP USER issue90_other;

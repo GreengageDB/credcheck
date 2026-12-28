@@ -17,7 +17,7 @@ DO $$ BEGIN CREATE USER aaa_do PASSWORD 'DummY'; END $$;
 CREATE FUNCTION create_aaa_func() RETURNS void LANGUAGE plpgsql AS
 $$ BEGIN CREATE USER aaa_func PASSWORD 'DummY'; END $$;
 SELECT create_aaa_func();
-SELECT setrole::regrole FROM pg_catalog.pg_db_role_setting WHERE 'credcheck_internal.force_change_password=true'=ANY(setconfig) ORDER BY 1;
+SELECT rolname AS setrole FROM pg_catalog.pg_db_role_setting JOIN pg_catalog.pg_roles ON oid = setrole WHERE 'credcheck_internal.force_change_password=true'=ANY(setconfig) ORDER BY 1;
 DROP FUNCTION create_aaa_func();
 DROP USER aaa_do;
 DROP USER aaa_func;

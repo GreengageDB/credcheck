@@ -30,7 +30,7 @@ SELECT create_aaa_func();
  
 (1 row)
 
-SELECT setrole::regrole FROM pg_catalog.pg_db_role_setting WHERE 'credcheck_internal.force_change_password=true'=ANY(setconfig) ORDER BY 1;
+SELECT rolname AS setrole FROM pg_catalog.pg_db_role_setting JOIN pg_catalog.pg_roles ON oid = setrole WHERE 'credcheck_internal.force_change_password=true'=ANY(setconfig) ORDER BY 1;
  setrole  
 ----------
  aaa_do
@@ -93,6 +93,7 @@ SELECT 1 AS after_password_change;
 
 -- DISCARD ALL (pgbouncer server_reset_query) does not force it again.
 DISCARD ALL;
+NOTICE:  command without clusterwide effect
 SELECT 1 AS after_discard_all;
  after_discard_all 
 -------------------

@@ -4,7 +4,12 @@
 -- commits, rolled back changes leave no trace.
 --
 LOAD 'credcheck';
+-- Greengage 6X: password_encryption is a Boolean there, the algorithm is set
+-- by password_hash_algorithm, which Greengage 7X doesn't have
+-- start_ignore
+SET password_hash_algorithm = 'scram-sha-256';
 SET password_encryption = 'scram-sha-256';
+-- end_ignore
 SET credcheck.password_min_length = 8;
 SET credcheck.password_reuse_history = 2;
 SELECT pg_password_history_reset();
@@ -89,6 +94,9 @@ SELECT * FROM hx;
 BEGIN;
 ALTER USER hx_a PASSWORD 'HxPassG_1';
 PREPARE TRANSACTION 'hx_2pc';
+-- Greengage: PREPARE TRANSACTION is not supported at all, and the
+-- transaction is left aborted
+ROLLBACK;
 SELECT * FROM hx;
 ALTER USER hx_a PASSWORD 'HxPassG_1';                -- G was not saved: ok
 
@@ -107,12 +115,10 @@ BEGIN;
 ALTER USER hx_r2 RENAME TO hx_r3;
 ALTER USER hx_r3 PASSWORD 'HxPassR_1';               -- error, in the history
 ROLLBACK;
--- the same password on two roles gives two different hashes (from PG 14,
--- before the hash is not salted)
+-- the same password on two roles gives two different hashes. Greengage: the
+-- hash is salted before PG 14 too
 CREATE USER hx_s PASSWORD 'HxPassR_2';
-SELECT count(DISTINCT password_hash) =
-       CASE WHEN current_setting('server_version_num')::int >= 140000
-            THEN 3 ELSE 2 END AS expected_distinct_hashes
+SELECT count(DISTINCT password_hash) = 3 AS expected_distinct_hashes
   FROM pg_password_history WHERE rolename IN ('hx_r2', 'hx_s');
 -- a new role with the name of a dropped role starts a new history
 DROP USER hx_r2;

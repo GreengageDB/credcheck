@@ -2,10 +2,9 @@
 -- Issue #91: length, character class and repeat rules count characters, not
 -- bytes, for multibyte encodings. Only meaningful in a UTF8 database.
 --
-SELECT getdatabaseencoding() <> 'UTF8' AS skip_test \gset
-\if :skip_test
-\quit
-\endif
+-- Greengage: psql of 6X has no \if to skip the test, it expects the UTF8
+-- database that the tests are run in
+SELECT getdatabaseencoding();
 
 LOAD 'credcheck';
 

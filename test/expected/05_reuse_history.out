@@ -61,7 +61,8 @@ SELECT pg_password_history_reset();
 -- session that renames or drops it (the policy can be set per role).
 SET credcheck.password_reuse_history = 2;
 -- no "MD5 password cleared" notice on rename (md5 is the default before PG14)
-SET password_encryption = 'scram-sha-256';
+-- Greengage 6X: password_encryption is a Boolean there, the algorithm is set
+-- by password_hash_algorithm, which Greengage 7X doesn't have
 CREATE USER credtest_rn WITH PASSWORD 'H8Hdre=S2';
 RESET credcheck.password_reuse_history;
 ALTER USER credtest_rn RENAME TO credtest_rn2;

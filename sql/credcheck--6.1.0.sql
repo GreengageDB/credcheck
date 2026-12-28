@@ -34,7 +34,7 @@ CREATE FUNCTION pg_password_history (
 )
 RETURNS SETOF record
 AS 'MODULE_PATHNAME'
-LANGUAGE C STRICT VOLATILE;
+LANGUAGE C STRICT VOLATILE EXECUTE ON MASTER;
 
 -- Register a view on the function for ease of use.
 CREATE VIEW pg_password_history AS
@@ -43,8 +43,14 @@ REVOKE ALL ON FUNCTION pg_password_history() FROM PUBLIC;
 REVOKE ALL ON pg_password_history FROM PUBLIC;
 -- The privileges on the function of a view are those of the user of the view.
 -- The column password_hash is NULL when the user is not a superuser.
-GRANT EXECUTE ON FUNCTION pg_password_history() TO pg_read_all_stats;
-GRANT SELECT ON pg_password_history TO pg_read_all_stats;
+-- Greengage: pg_read_all_stats appeared in Postgres 10, only superusers can
+-- see the password history before.
+DO $$ BEGIN
+    IF setting::int >= 100000 FROM pg_settings WHERE name = 'server_version_num' THEN
+        GRANT EXECUTE ON FUNCTION pg_password_history() TO pg_read_all_stats;
+        GRANT SELECT ON pg_password_history TO pg_read_all_stats;
+    END IF;
+END; $$;
 
 ----
 -- Change password creation timestamp for all entries of the specified
@@ -89,11 +95,19 @@ CREATE FUNCTION pg_banned_role (
 )
 RETURNS SETOF record
 AS 'MODULE_PATHNAME'
-LANGUAGE C STRICT VOLATILE;
+LANGUAGE C STRICT VOLATILE EXECUTE ON MASTER;
 
 -- Register a view on the function for ease of use.
-CREATE VIEW pg_banned_role AS
-  SELECT roleid::regrole, failure_count, banned_date FROM pg_banned_role();
+DO $$ BEGIN
+    IF setting::int >= 90500 FROM pg_settings WHERE name = 'server_version_num' THEN
+        CREATE VIEW pg_banned_role AS
+          SELECT roleid::regrole, failure_count, banned_date FROM pg_banned_role();
+    ELSE
+        CREATE VIEW pg_banned_role AS
+          SELECT rolname, failure_count, banned_date FROM pg_banned_role()
+            JOIN pg_catalog.pg_roles ON oid = roleid;
+    END IF;
+END; $$;
 
 -- Don't want this to be available to non-superusers.
 REVOKE ALL ON FUNCTION pg_banned_role_reset() FROM PUBLIC;
@@ -101,8 +115,14 @@ REVOKE ALL ON FUNCTION pg_banned_role_reset(name) FROM PUBLIC;
 
 REVOKE ALL ON FUNCTION pg_banned_role() FROM PUBLIC;
 REVOKE ALL ON pg_banned_role FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION pg_banned_role() TO pg_read_all_stats;
-GRANT SELECT ON pg_banned_role TO pg_read_all_stats;
+-- Greengage: pg_read_all_stats appeared in Postgres 10, only superusers can
+-- see the banned roles before.
+DO $$ BEGIN
+    IF setting::int >= 100000 FROM pg_settings WHERE name = 'server_version_num' THEN
+        GRANT EXECUTE ON FUNCTION pg_banned_role() TO pg_read_all_stats;
+        GRANT SELECT ON pg_banned_role TO pg_read_all_stats;
+    END IF;
+END; $$;
 ----
 -- Record an authentication failure reported from outside PostgreSQL, for
 -- environments where a connection pooler (e.g. PgBouncer with auth_query)
@@ -162,12 +182,18 @@ CREATE FUNCTION credcheck_lastlog (
 )
 RETURNS SETOF record
 AS 'MODULE_PATHNAME', 'credcheck_lastlog'
-LANGUAGE C VOLATILE;
+LANGUAGE C VOLATILE EXECUTE ON MASTER;
 
 CREATE VIEW pg_lastlog AS
   SELECT * FROM credcheck_lastlog();
 
 REVOKE ALL ON FUNCTION credcheck_lastlog() FROM PUBLIC;
 REVOKE ALL ON pg_lastlog FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION credcheck_lastlog() TO pg_read_all_stats;
-GRANT SELECT ON pg_lastlog TO pg_read_all_stats;
+-- Greengage: pg_read_all_stats appeared in Postgres 10, only superusers can
+-- see the last-login history before.
+DO $$ BEGIN
+    IF setting::int >= 100000 FROM pg_settings WHERE name = 'server_version_num' THEN
+        GRANT EXECUTE ON FUNCTION credcheck_lastlog() TO pg_read_all_stats;
+        GRANT SELECT ON pg_lastlog TO pg_read_all_stats;
+    END IF;
+END; $$;

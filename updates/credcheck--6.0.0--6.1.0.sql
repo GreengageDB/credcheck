@@ -17,14 +17,22 @@ CREATE FUNCTION pg_banned_role (
 )
 RETURNS SETOF record
 AS 'MODULE_PATHNAME'
-LANGUAGE C STRICT VOLATILE;
+LANGUAGE C STRICT VOLATILE EXECUTE ON MASTER;
 
-CREATE VIEW pg_banned_role AS
-  SELECT roleid::regrole, failure_count, banned_date FROM pg_banned_role();
+-- Greengage: the regrole type appeared in Postgres 9.5
+DO $$ BEGIN
+    IF setting::int >= 90500 FROM pg_settings WHERE name = 'server_version_num' THEN
+        CREATE VIEW pg_banned_role AS
+          SELECT roleid::regrole, failure_count, banned_date FROM pg_banned_role();
+    ELSE
+        CREATE VIEW pg_banned_role AS
+          SELECT rolname, failure_count, banned_date FROM pg_banned_role()
+            JOIN pg_catalog.pg_roles ON oid = roleid;
+    END IF;
+END; $$;
 
 REVOKE ALL ON FUNCTION pg_banned_role() FROM PUBLIC;
 REVOKE ALL ON pg_banned_role FROM PUBLIC;
-GRANT SELECT ON pg_banned_role TO pg_read_all_stats;
 
 ----
 -- The databases where the extension was created in version 0.2.0 or older have
@@ -49,13 +57,12 @@ BEGIN
 	)
 	RETURNS SETOF record
 	AS 'MODULE_PATHNAME'
-	LANGUAGE C STRICT VOLATILE;
+	LANGUAGE C STRICT VOLATILE EXECUTE ON MASTER;
 
 	CREATE VIEW pg_password_history AS
 	  SELECT * FROM pg_password_history();
 	REVOKE ALL ON FUNCTION pg_password_history() FROM PUBLIC;
 	REVOKE ALL ON pg_password_history FROM PUBLIC;
-	GRANT SELECT ON pg_password_history TO pg_read_all_stats;
 
 	CREATE FUNCTION pg_password_history_timestamp( IN username name, IN new_timestamp timestamp with time zone)
 	RETURNS integer
@@ -70,6 +77,14 @@ $upd$;
 -- the function of a view are those of the user of the view. The column
 -- password_hash of pg_password_history is NULL when the user is not a superuser.
 ----
-GRANT EXECUTE ON FUNCTION pg_password_history() TO pg_read_all_stats;
-GRANT EXECUTE ON FUNCTION pg_banned_role() TO pg_read_all_stats;
-GRANT EXECUTE ON FUNCTION credcheck_lastlog() TO pg_read_all_stats;
+-- Greengage: pg_read_all_stats appeared in Postgres 10, only superusers can
+-- use the views before. The views dropped above are granted here too.
+DO $$ BEGIN
+    IF setting::int >= 100000 FROM pg_settings WHERE name = 'server_version_num' THEN
+        GRANT EXECUTE ON FUNCTION pg_password_history() TO pg_read_all_stats;
+        GRANT SELECT ON pg_password_history TO pg_read_all_stats;
+        GRANT EXECUTE ON FUNCTION pg_banned_role() TO pg_read_all_stats;
+        GRANT SELECT ON pg_banned_role TO pg_read_all_stats;
+        GRANT EXECUTE ON FUNCTION credcheck_lastlog() TO pg_read_all_stats;
+    END IF;
+END; $$;

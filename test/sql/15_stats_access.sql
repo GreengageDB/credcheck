@@ -21,7 +21,9 @@ SELECT rolename, password_date IS NOT NULL AS has_date, password_hash IS NOT NUL
   FROM pg_password_history WHERE rolename = 'stats_target';
 SELECT password_hash IS NOT NULL AS has_hash
   FROM pg_password_history() WHERE rolename = 'stats_target';
-SELECT roleid, failure_count FROM pg_banned_role WHERE roleid = 'stats_target'::regrole;
+-- Greengage: the role of the view is roleid::regrole from Postgres 9.5 and
+-- rolname before, so find it in the row
+SELECT failure_count FROM pg_banned_role AS r WHERE r::text LIKE '(stats_target,%';
 -- but nothing can be changed
 SELECT pg_password_history_reset();
 SELECT pg_banned_role_reset();

@@ -57,6 +57,11 @@
 #include "access/hash.h"
 #endif
 
+#if PG_VERSION_NUM < 90500
+/* pg_write_barrier(), included by storage/lwlock.h in later versions */
+#include "port/atomics.h"
+#endif
+
 /*
  * Compatibility with older PostgreSQL versions: pg_write_barrier() only
  * exists since PostgreSQL 14, and palloc_extended()/MemoryContextAllocExtended()
@@ -101,10 +106,6 @@
 #endif
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
-#if PG_VERSION_NUM < 90500
-/* pg_write_barrier(), included by storage/lwlock.h in later versions */
-#include "port/atomics.h"
-#endif
 #include "storage/lmgr.h"
 #include "access/xact.h"
 #include "storage/shmem.h"
@@ -122,6 +123,7 @@
 #include "utils/datetime.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
+#include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
 #include "utils/timestamp.h"
@@ -170,6 +172,36 @@ check_coordinator(const char *funcname)
 #else
 #define NOT_IN_PARALLEL_WORKER (true)
 #define MyLatch (&MyProc->procLatch)
+#endif
+
+/* The sizes of a memory context are given one by one before Postgres 9.6 */
+#ifndef ALLOCSET_DEFAULT_SIZES
+#define ALLOCSET_DEFAULT_SIZES \
+	ALLOCSET_DEFAULT_MINSIZE, ALLOCSET_DEFAULT_INITSIZE, ALLOCSET_DEFAULT_MAXSIZE
+#endif
+
+/*
+ * Before Postgres 9.5 the role of ALTER ROLE and the roles of DROP ROLE are
+ * plain names, there is no RoleSpec node.
+ */
+#if PG_VERSION_NUM >= 90500
+#define AlterRoleName(stmt)				((stmt)->role->rolename)
+#define AlterRoleOid(stmt, missing_ok)	get_rolespec_oid((stmt)->role, missing_ok)
+#define DropRoleName(cell)				(((RoleSpec *) lfirst(cell))->rolename)
+#else
+#define AlterRoleName(stmt)				((stmt)->role)
+#define AlterRoleOid(stmt, missing_ok)	get_role_oid((stmt)->role, missing_ok)
+#define DropRoleName(cell)				(strVal(lfirst(cell)))
+#endif
+
+/*
+ * Before Postgres 10 a utility statement comes without PlannedStmt, and the
+ * position of a statement in a query string holding several ones is unknown.
+ */
+#if PG_VERSION_NUM >= 100000
+#define StmtLocation(pstmt)	(pstmt)->stmt_location, (pstmt)->stmt_len
+#else
+#define StmtLocation(pstmt)	-1, 0
 #endif
 
 /* BasicOpenFile() takes the file mode before Postgres 11 */
@@ -604,6 +636,7 @@ static void lastlog_append_marker(LastlogType type);
 static void lastlog_record_login(Port *port);
 static void lastlog_finalize_session(int code, Datum arg);
 static void lastlog_track_last_query(const char *query_string, int location, int len);
+static bool is_client_query(const char *source);
 static bool query_has_password(const char *s);
 static void mask_passwords(char *s);
 /* nesting level of utility statements being executed (lastlog tracking) */
@@ -621,9 +654,7 @@ static void credcheck_max_auth_failure(Port *port, int status);
 static float get_auth_failure(const char *username, Oid userid, int status);
 static float save_auth_failure(Port *port, Oid userid);
 static void remove_auth_failure(const char *username, Oid userid);
-#if PG_VERSION_NUM >= 120000
 static void pgaf_forget_role(Oid roleid);
-#endif
 static void pg_banned_role_internal(FunctionCallInfo fcinfo);
 static void set_force_change_password(Oid databaseid, Oid roleid, char *valuestr);
 static void fc_xact_callback(XactEvent event, void *arg);
@@ -2404,11 +2435,11 @@ ph_queue_role_change(Node *parsetree, List *drop_oids)
 
 		forboth(item, ((DropRoleStmt *) parsetree)->roles, oid, drop_oids)
 		{
-			RoleSpec   *rolspec = lfirst(item);
+			const char *rolename = DropRoleName(item);
 
-			if (rolspec->rolename != NULL)
+			if (rolename != NULL)
 			{
-				ph_queue(PH_OP_DROP, rolspec->rolename, NULL, NULL);
+				ph_queue(PH_OP_DROP, rolename, NULL, NULL);
 				((PhPendingOp *) llast(ph_pending))->roleid = lfirst_oid(oid);
 			}
 		}
@@ -2566,8 +2597,8 @@ ph_effective_history(const char *username, int *nentries)
  * Hash of a password stored in the history. The salt is the OID of the role:
  * unlike its name it does not change when the role is renamed, and it is
  * preserved by pg_upgrade. Up to credcheck 6.0 the salt was the role name, see
- * ph_legacy_password_hash(). Before PostgreSQL 14 str_to_sha256() does not use
- * the salt.
+ * ph_legacy_password_hash(). Greengage: str_to_sha256() uses the salt before
+ * PostgreSQL 14 too.
  */
 static char *
 ph_password_hash(const char *password, Oid roleid)
@@ -2677,7 +2708,9 @@ ph_xact_callback(XactEvent event, void *arg)
 	switch (event)
 	{
 		case XACT_EVENT_PRE_COMMIT:
+#if PG_VERSION_NUM >= 90500
 		case XACT_EVENT_PARALLEL_PRE_COMMIT:
+#endif
 			break;
 		case XACT_EVENT_COMMIT:
 
@@ -3882,11 +3915,9 @@ _PG_init(void)
 	prev_ProcessUtility = ProcessUtility_hook;
 	ProcessUtility_hook = cc_ProcessUtility;
 
-#if PG_VERSION_NUM >= 120000
 	/* apply or discard the password history changes at transaction end */
 	RegisterXactCallback(ph_xact_callback, NULL);
 	RegisterSubXactCallback(ph_subxact_callback, NULL);
-#endif
 	/* lift a forced password change when the change is committed */
 	RegisterXactCallback(fc_xact_callback, NULL);
 	RegisterSubXactCallback(fc_subxact_callback, NULL);
@@ -3919,10 +3950,8 @@ _PG_fini(void)
 	check_password_hook = prev_check_password_hook;
 	ProcessUtility_hook = prev_ProcessUtility;
 	emit_log_hook = prev_log_hook;
-#if PG_VERSION_NUM >= 120000
 	UnregisterXactCallback(ph_xact_callback, NULL);
 	UnregisterSubXactCallback(ph_subxact_callback, NULL);
-#endif
 #if PG_VERSION_NUM >= 150000
 	shmem_request_hook = prev_shmem_request_hook;
 #endif
@@ -4013,6 +4042,22 @@ cc_run_utility(PEL_PROCESSUTILITY_PROTO)
 	ll_utility_depth--;
 }
 
+/*
+ * Return true if the option of CREATE ROLE or ALTER ROLE sets or removes the
+ * password. Before Postgres 10 ENCRYPTED PASSWORD and UNENCRYPTED PASSWORD
+ * are options of their own, and they are a password change too.
+ */
+static bool
+is_password_option(DefElem *defel)
+{
+	return strcmp(defel->defname, "password") == 0
+#if PG_VERSION_NUM < 100000
+		|| strcmp(defel->defname, "encryptedPassword") == 0
+		|| strcmp(defel->defname, "unencryptedPassword") == 0
+#endif
+		;
+}
+
 /* Return true if the ALTER ROLE statement sets or removes the password. */
 static bool
 alter_role_has_password(AlterRoleStmt *stmt)
@@ -4023,7 +4068,7 @@ alter_role_has_password(AlterRoleStmt *stmt)
 	{
 		DefElem    *defel = (DefElem *) lfirst(option);
 
-		if (strcmp(defel->defname, "password") == 0)
+		if (is_password_option(defel))
 			return true;
 	}
 	return false;
@@ -4088,6 +4133,10 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 	bool		force_change = force_change_password && MyProcPort != NULL;
 	/* Same for lifting a forced password change (issue #90). */
 	Oid			force_reset_roleid = InvalidOid;
+#if PG_VERSION_NUM < 110000
+	/* the query string of the client, before a masked copy is made of it */
+	const char *client_query = queryString;
+#endif
 
 	elog(DEBUG1, "Start cc_ProcessUtility()");
 
@@ -4118,9 +4167,18 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 	 * Remember the last executed statement for the lastlog view: utility
 	 * statements do not go through ExecutorStart (issue #87).
 	 */
-	if (context == PROCESS_UTILITY_TOPLEVEL)
-		lastlog_track_last_query(queryString, pstmt->stmt_location,
-								 pstmt->stmt_len);
+	if (context == PROCESS_UTILITY_TOPLEVEL
+#if PG_VERSION_NUM < 110000
+		/*
+		 * The statements of a query string holding several of them aren't
+		 * top-level ones there. Tell them from the statements executed by a
+		 * function as cc_ExecutorStart() does.
+		 */
+		|| (context == PROCESS_UTILITY_QUERY && ll_utility_depth == 0 &&
+			is_client_query(client_query))
+#endif
+		)
+		lastlog_track_last_query(queryString, StmtLocation(pstmt));
 
 	/*
 	 * In an aborted transaction block the only statements that get here are
@@ -4152,8 +4210,12 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 		 */
 		if (IsA(parsetree, CreateRoleStmt) || IsA(parsetree, AlterRoleStmt))
 		{
+#if PG_VERSION_NUM >= 100000
 			pstmt = copyObject(pstmt);
 			parsetree = pstmt->utilityStmt;
+#else
+			parsetree = copyObject(parsetree);
+#endif
 		}
 
 		/*
@@ -4168,10 +4230,10 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 
 			foreach(item, ((DropRoleStmt *) parsetree)->roles)
 			{
-				RoleSpec   *rolspec = lfirst(item);
+				const char *rolename = DropRoleName(item);
 
-				drop_oids = lappend_oid(drop_oids, rolspec->rolename ?
-										get_role_oid(rolspec->rolename, true) :
+				drop_oids = lappend_oid(drop_oids, rolename ?
+										get_role_oid(rolename, true) :
 										InvalidOid);
 			}
 		}
@@ -4198,16 +4260,18 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 			PG_END_TRY();
 			nocheck_running = save_nocheck;
 
-#if PG_VERSION_NUM >= 120000
 			/* the password history must follow the role in all cases */
 			if (role_change != NULL)
 				ph_queue_role_change(role_change, drop_oids);
-#endif
 			return;
 		}
 
 		login_user = (MyProcPort != NULL) ? MyProcPort->user_name :
+#if PG_VERSION_NUM >= 90500
 			GetUserNameFromId(GetSessionUserId(), true);
+#else
+			GetUserNameFromId(GetSessionUserId());
+#endif
 		if (login_user == NULL || !is_in_whitelist(login_user, username_whitelist))
 		{
 			/*
@@ -4247,7 +4311,7 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 				AlterRoleStmt *astmt = (AlterRoleStmt *) parsetree;
 
 				if (!alter_role_has_password(astmt)
-					|| get_rolespec_oid(astmt->role, true) != GetAuthenticatedUserId())
+					|| AlterRoleOid(astmt, true) != GetAuthenticatedUserId())
 					ereport(ERROR,
 							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
 								errmsg(gettext_noop("you must change your password first."))));
@@ -4279,9 +4343,6 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 				ListCell      *option;
 				bool	   has_other_option = false;
 				bool	   skip_valid_policy = false;
-#if PG_VERSION_NUM < 90500
-				bool	   has_encrypted_password = false;
-#endif
 				DefElem    *dvalidUntil = NULL;
 				DefElem    *dpassword = NULL;
 
@@ -4317,14 +4378,14 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 				 * the VALID UNTIL policy too (issue #96).
 				 */
 				skip_valid_policy = IsBinaryUpgrade ||
-					is_in_whitelist(stmt->role->rolename, password_valid_whitelist);
+					is_in_whitelist(AlterRoleName(stmt), password_valid_whitelist);
 
 				/* Extract options from the statement node tree */
 				foreach(option, stmt->options)
 				{
 					DefElem    *defel = (DefElem *) lfirst(option);
 
-					if (strcmp(defel->defname, "password") == 0)
+					if (is_password_option(defel))
 					{
 						dpassword = defel;
 					}
@@ -4332,14 +4393,6 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 					{
 						dvalidUntil = defel;
 					}
-#if PG_VERSION_NUM < 90500
-					else if (strcmp(defel->defname, "encryptedPassword") == 0 ||
-							 strcmp(defel->defname, "unencryptedPassword") == 0)
-					{
-						/* ENCRYPTED / UNENCRYPTED PASSWORD is a password change too */
-						has_encrypted_password = true;
-					}
-#endif
 					else
 					{
 						/* any other role option (SUPERUSER, CREATEROLE, ...) */
@@ -4367,7 +4420,7 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 
 				/* Setting the same password again is not a change either. */
 				if (force_change &&
-					is_current_password(stmt->role->rolename, strVal(dpassword->arg)))
+					is_current_password(AlterRoleName(stmt), strVal(dpassword->arg)))
 						ereport(ERROR,
 							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
 								errmsg(gettext_noop("the new password must be different from the current one."))));
@@ -4375,7 +4428,7 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 				/* check the password set */
 				if (dpassword && dpassword->arg)
 				{
-					Oid		target = get_role_oid(stmt->role->rolename, true);
+					Oid		target = get_role_oid(AlterRoleName(stmt), true);
 
 					/*
 					 * Serialize the password changes of a role until the end
@@ -4389,7 +4442,7 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 										 ShareUpdateExclusiveLock);
 
 					/* checked and saved into the history on success */
-					hist_save_user = pstrdup(stmt->role->rolename);
+					hist_save_user = pstrdup(AlterRoleName(stmt));
 					hist_save_password = pstrdup(strVal(dpassword->arg));
 					hist_save_target = target;
 				}
@@ -4442,14 +4495,8 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 					 * own role, otherwise privileged options (SUPERUSER, CREATEROLE, ...)
 					 * would run as the bootstrap superuser.
 					 */
-#if PG_VERSION_NUM >= 90500
 					if (!superuser() && !has_other_option
-						&& get_rolespec_oid(stmt->role, false) == GetUserId())
-#else
-					if (!superuser() && (dpassword != NULL || has_encrypted_password)
-						&& !has_other_option
-						&& get_role_oid(stmt->role, false) == GetUserId())
-#endif
+						&& AlterRoleOid(stmt, false) == GetUserId())
 						use_superuser_priv = true;
 				}
 
@@ -4478,7 +4525,7 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 
 				/* Own password changed: lift the restriction on success */
 				if (force_change && dpassword != NULL)
-					force_reset_roleid = get_role_oid(stmt->role->rolename, true);
+					force_reset_roleid = get_role_oid(AlterRoleName(stmt), true);
 
 				break;
 			}
@@ -4522,7 +4569,7 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 				{
 					DefElem    *defel = (DefElem *) lfirst(option);
 
-					if (strcmp(defel->defname, "password") == 0)
+					if (is_password_option(defel))
 					{
 						dpassword = defel;
 					}
@@ -4636,7 +4683,6 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 	 * The statement succeeded, queue the history changes: they are applied
 	 * when the transaction commits.
 	 */
-#if PG_VERSION_NUM >= 120000
 	/*
 	 * The reuse policy is only checked now that PostgreSQL has accepted the
 	 * statement, the error cancels it. Before, a user without privilege on the
@@ -4665,7 +4711,6 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 	/* rename or remove the roles in the history once it is done */
 	if (role_change != NULL)
 		ph_queue_role_change(role_change, drop_oids);
-#endif
 	if (force_reset_roleid != InvalidOid)
 	{
 		/* RESET the role setting, valuestr = NULL */
@@ -6705,7 +6750,6 @@ remove_auth_failure(const char *username, Oid userid)
 	LWLockRelease(pgaf->lock);
 }
 
-#if PG_VERSION_NUM >= 120000
 /*
  * Remove a dropped role from the auth failure cache, whatever the settings are.
  * Called once the transaction is committed: must not raise an error.
@@ -6723,7 +6767,6 @@ pgaf_forget_role(Oid roleid)
 	hash_search(pgaf_hash, &key, HASH_REMOVE, NULL);
 	LWLockRelease(pgaf->lock);
 }
-#endif
 
 PG_FUNCTION_INFO_V1(credcheck_record_auth_failure);
 
@@ -7089,8 +7132,7 @@ cc_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	if (lastlog_enabled && lastlog_track_query && ll_utility_depth == 0
 		&& is_client_query(queryDesc->sourceText))
 		lastlog_track_last_query(queryDesc->sourceText,
-								 queryDesc->plannedstmt->stmt_location,
-								 queryDesc->plannedstmt->stmt_len);
+								 StmtLocation(queryDesc->plannedstmt));
 
 	/* Continue the normal behavior */
 	if (prev_ExecutorStart)
@@ -7121,7 +7163,7 @@ cc_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 		prev_object_access_hook(access, classId, objectId, subId, arg);
 
 	if (access == OAT_FUNCTION_EXECUTE && force_change_password
-		&& MyProcPort != NULL && NOT_IN_PARALLEL_WORKER
+		&& MyProcPort != NULL && NOT_IN_PARALLEL_WORKER && !IS_ENTRY_DB_QE()
 		&& debug_query_string == NULL && error_context_stack == NULL
 		&& !is_in_whitelist(MyProcPort->user_name, username_whitelist))
 		ereport(ERROR,
@@ -7143,10 +7185,16 @@ fc_xact_callback(XactEvent event, void *arg)
 			if (fc_lift_nestlevel > 0)
 				(void) set_config_option("credcheck_internal.force_change_password",
 										 "off", PGC_SUSET, PGC_S_SESSION,
-										 GUC_ACTION_SET, true, 0, false);
+										 GUC_ACTION_SET, true, 0
+#if PG_VERSION_NUM >= 90500
+										 , false
+#endif
+										 );
 			fc_lift_nestlevel = 0;
 			break;
+#if PG_VERSION_NUM >= 90500
 		case XACT_EVENT_PARALLEL_PRE_COMMIT:
+#endif
 		case XACT_EVENT_PRE_PREPARE:
 			break;
 		default:

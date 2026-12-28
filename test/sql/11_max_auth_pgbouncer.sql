@@ -27,7 +27,7 @@ SELECT failure_count, banned_date IS NOT NULL AS banned
 -- The date does not depend on the time zone of the session (issue #111).
 SET timezone = 'Asia/Kolkata';
 SELECT now() - banned_date < '1 minute' AS recent
-  FROM pg_banned_role WHERE roleid='ban_test'::regrole;
+  FROM pg_banned_role() JOIN pg_roles ON oid = roleid WHERE rolname='ban_test';
 RESET timezone;
 
 -- A whitelisted role is never rejected by the hook, so it is not reported as

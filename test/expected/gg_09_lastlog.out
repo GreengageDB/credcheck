@@ -32,9 +32,10 @@ SELECT type, state FROM pg_lastlog WHERE pid = pg_backend_pid();
  user | still connected
 (1 row)
 
--- The query string holding several statements is kept as a whole, with the
--- password masked whatever credcheck.no_password_logging is
-\! PGOPTIONS='-c credcheck.no_password_logging=off' psql -X -q -At -U credtest_ll -d postgres -c "ALTER USER credtest_ll PASSWORD 'Secr3t=Pw1'; SELECT 1"
+-- The password is masked whatever credcheck.no_password_logging is. The query
+-- string holding several statements is kept as a whole: the position of a
+-- statement in it isn't known before Postgres 10, nor for a plan of GPORCA
+\! PGOPTIONS='-c credcheck.no_password_logging=off -c optimizer=on' psql -X -q -At -U credtest_ll -d postgres -c "ALTER USER credtest_ll PASSWORD 'Secr3t=Pw1'; SELECT 1"
 1
 -- The entry db QE reads the history, but it isn't recorded
 SELECT current_user AS superuser \gset
@@ -47,13 +48,32 @@ SELECT ll_wait(2);
  
 (1 row)
 
-SELECT state, query, logout_time > login_time AND duration IS NOT NULL AS ended
+-- From Postgres 10 the statement is kept without its semicolon
+SELECT state, rtrim(query, ';') AS query, logout_time > login_time AND duration IS NOT NULL AS ended
 FROM pg_lastlog WHERE username = 'credtest_ll' ORDER BY login_time;
-    state     |                                     query                                      | ended 
---------------+--------------------------------------------------------------------------------+-------
- disconnected | ALTER USER credtest_ll PASSWORD '..........'; SELECT 1                         | t
- disconnected | CREATE TABLE ll_entry AS SELECT username FROM pg_lastlog DISTRIBUTED RANDOMLY; | t
+    state     |                                     query                                     | ended 
+--------------+-------------------------------------------------------------------------------+-------
+ disconnected | ALTER USER credtest_ll PASSWORD '..........'; SELECT 1                        | t
+ disconnected | CREATE TABLE ll_entry AS SELECT username FROM pg_lastlog DISTRIBUTED RANDOMLY | t
 (2 rows)
+
+-- The utility statements of a query string holding several statements aren't
+-- executed as top-level statements before Postgres 11. They are kept too: with
+-- the whole query string where the position of a statement isn't known, alone
+-- elsewhere
+\! psql -X -q -At -U credtest_ll -d postgres -c "CREATE TABLE ll_multi AS SELECT 1 AS i DISTRIBUTED BY (i); DROP TABLE ll_multi"
+SELECT ll_wait(3);
+ ll_wait 
+---------
+ 
+(1 row)
+
+SELECT substring(query from 'DROP TABLE ll_multi$') AS last_statement
+FROM pg_lastlog WHERE username = 'credtest_ll' ORDER BY login_time DESC LIMIT 1;
+   last_statement    
+---------------------
+ DROP TABLE ll_multi
+(1 row)
 
 -- The background worker marks a clean shutdown, and the history is kept
 \c
@@ -73,10 +93,11 @@ SELECT count(*) FROM pg_lastlog WHERE type = 'crash';
 SELECT count(*) FROM pg_lastlog WHERE username = 'credtest_ll';
  count 
 -------
-     2
+     3
 (1 row)
 
--- No query is kept with credcheck.lastlog_query_size = 0
+-- No query is kept with credcheck.lastlog_query_size = 0, and the history
+-- is kept when the size of its records changes
 \c
 \! psql -X -q -At -U credtest_ll -d postgres -c "SELECT 1"
 1
@@ -90,9 +111,12 @@ SELECT state, query IS NULL AS no_query FROM pg_lastlog
 WHERE username = 'credtest_ll' OR pid = pg_backend_pid() ORDER BY login_time;
       state      | no_query 
 -----------------+----------
+ disconnected    | t
+ disconnected    | t
+ disconnected    | t
  still connected | t
  disconnected    | t
-(2 rows)
+(5 rows)
 
 \c
 DROP TABLE ll_entry;

@@ -38,17 +38,27 @@ END $$ LANGUAGE plpgsql;
 -- history was removed on segments
 \! psql -At -F ' ' -c "SELECT content, port, datadir FROM gp_segment_configuration WHERE role = 'p' ORDER BY content" postgres | while read c p d; do echo "content $c: $(ps -eo args | grep -c "^postgres: *$p, .*credcheck lastlog flusher") worker, $(ls "$d" | grep -c '^credcheck\.lastlog$') file"; done
 SELECT type, state FROM pg_lastlog WHERE pid = pg_backend_pid();
--- The query string holding several statements is kept as a whole, with the
--- password masked whatever credcheck.no_password_logging is
-\! PGOPTIONS='-c credcheck.no_password_logging=off' psql -X -q -At -U credtest_ll -d postgres -c "ALTER USER credtest_ll PASSWORD 'Secr3t=Pw1'; SELECT 1"
+-- The password is masked whatever credcheck.no_password_logging is. The query
+-- string holding several statements is kept as a whole: the position of a
+-- statement in it isn't known before Postgres 10, nor for a plan of GPORCA
+\! PGOPTIONS='-c credcheck.no_password_logging=off -c optimizer=on' psql -X -q -At -U credtest_ll -d postgres -c "ALTER USER credtest_ll PASSWORD 'Secr3t=Pw1'; SELECT 1"
 -- The entry db QE reads the history, but it isn't recorded
 SELECT current_user AS superuser \gset
 \c - credtest_ll
 CREATE TABLE ll_entry AS SELECT username FROM pg_lastlog DISTRIBUTED RANDOMLY;
 \c - :superuser
 SELECT ll_wait(2);
-SELECT state, query, logout_time > login_time AND duration IS NOT NULL AS ended
+-- From Postgres 10 the statement is kept without its semicolon
+SELECT state, rtrim(query, ';') AS query, logout_time > login_time AND duration IS NOT NULL AS ended
 FROM pg_lastlog WHERE username = 'credtest_ll' ORDER BY login_time;
+-- The utility statements of a query string holding several statements aren't
+-- executed as top-level statements before Postgres 11. They are kept too: with
+-- the whole query string where the position of a statement isn't known, alone
+-- elsewhere
+\! psql -X -q -At -U credtest_ll -d postgres -c "CREATE TABLE ll_multi AS SELECT 1 AS i DISTRIBUTED BY (i); DROP TABLE ll_multi"
+SELECT ll_wait(3);
+SELECT substring(query from 'DROP TABLE ll_multi$') AS last_statement
+FROM pg_lastlog WHERE username = 'credtest_ll' ORDER BY login_time DESC LIMIT 1;
 -- The background worker marks a clean shutdown, and the history is kept
 -- start_ignore
 \! gpstop -raq -M fast
@@ -57,7 +67,8 @@ FROM pg_lastlog WHERE username = 'credtest_ll' ORDER BY login_time;
 SELECT type FROM pg_lastlog WHERE type <> 'user' ORDER BY login_time DESC LIMIT 2;
 SELECT count(*) FROM pg_lastlog WHERE type = 'crash';
 SELECT count(*) FROM pg_lastlog WHERE username = 'credtest_ll';
--- No query is kept with credcheck.lastlog_query_size = 0
+-- No query is kept with credcheck.lastlog_query_size = 0, and the history
+-- is kept when the size of its records changes
 -- start_ignore
 \! gpconfig -c credcheck.lastlog_query_size -v 0
 \! gpstop -raq -M fast

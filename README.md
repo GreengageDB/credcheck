@@ -518,7 +518,7 @@ But one thing was missing, there was no password reuse policy enforcement. That 
 
 The credcheck extension adds the "Password Reuse Policy" in release 1.0. To used this feature, the credcheck extension MUST be added to `shared_preload_libraries` configuration option.
 
-All users passwords are historicized in shared memory together with the timestamps of when these passwords were set. The passwords history is saved into a file named `$PGDATA/pg_password_history` to be reloaded in shared memory at startup. This file must be part of your backups if you don't want to loose the password history, hopefully pg_basebackup will take care of it. Starting from PostgreSQL 15, the password history is also replication-aware: a custom WAL resource manager ships every mutation (add, remove, rename, reset, timestamp update) to standbys through the usual WAL streaming, so the history stays consistent across a primary/replica setup and survives a failover. Passwords are stored and compared as sha256 hashes, never in plain text. From PostgreSQL 14, the hash is an HMAC-SHA256 salted with the OID of the role, so the same password gives a different hash for each role and the history still applies after `ALTER ROLE ... RENAME`. Up to credcheck 6.0 the salt was the role name: such entries are still checked until they leave the history, but they no longer match once the role has been renamed. Before PostgreSQL 14 the hash is not salted.
+All users passwords are historicized in shared memory together with the timestamps of when these passwords were set. The passwords history is saved into a file named `$PGDATA/pg_password_history` to be reloaded in shared memory at startup. This file must be part of your backups if you don't want to loose the password history, hopefully pg_basebackup will take care of it. Starting from PostgreSQL 15, the password history is also replication-aware: a custom WAL resource manager ships every mutation (add, remove, rename, reset, timestamp update) to standbys through the usual WAL streaming, so the history stays consistent across a primary/replica setup and survives a failover. Passwords are stored and compared as sha256 hashes, never in plain text. The hash is an HMAC-SHA256 salted with the OID of the role, so the same password gives a different hash for each role and the history still applies after `ALTER ROLE ... RENAME`. Up to credcheck 6.0 the salt was the role name: such entries are still checked until they leave the history, but they no longer match once the role has been renamed. Upstream salts the hash from PostgreSQL 14 only, here it is salted on Greengage 6 and 7 too, see [Greengage](#greengage).
 
 The password history follows the transactions. The changes made by `CREATE ROLE`,
 `ALTER ROLE ... PASSWORD`, `ALTER ROLE ... RENAME` and `DROP ROLE` are only
@@ -968,8 +968,8 @@ libraries already listed there, and restart the cluster:
 	gpstop -ar
 
 The checks, the password reuse policy, the authentication failure ban, the
-forced password change and the last-login history work on the coordinator
-only. The functions changing the password history or the banned roles, and
+forced password change, the login time restrictions and the last-login history
+work on the coordinator only. The functions changing the password history or the banned roles, and
 `credcheck_is_banned()`, can't be executed on segments, for example when they
 are called for each row of a distributed table. The background worker of the
 last-login history is started on the coordinator only, whatever
@@ -977,14 +977,46 @@ last-login history is started on the coordinator only, whatever
 role is changed on the coordinator and on segments, as `ALTER ROLE ... SET`
 does.
 
+The login time restrictions are checked when a client connects to the
+coordinator. The connections of the coordinator to segments and its entry db
+QEs aren't refused, so the sessions opened before a denied period go on
+working, and neither are the utility-mode connections to segments. The
+utility-mode connections to the coordinator are refused as the other ones:
+any role can ask for such a connection, so it would be a way around the
+restrictions otherwise. The management utilities connect to the coordinator
+as any client does, in utility mode too: add the role they are run as,
+usually `gpadmin`, to `credcheck.whitelist_login_time`, otherwise `gpstate`,
+`gpconfig`, `gpstop`
+and the others fail during the denied periods, and `gpstart` leaves the
+coordinator started in admin mode after its timeout. `gpconfig` quotes the
+value itself:
+
+	gpconfig -c credcheck.whitelist_login_time -v 'gpadmin,backup'
+	gpconfig -c credcheck.login_denied_days -v 'sat,sun'
+	gpstop -u
+
+If no role is left to connect, remove the settings from `postgresql.conf` in
+the data directory of the coordinator and reload it with `pg_ctl reload -D`, or
+stop the coordinator left in admin mode with `pg_ctl stop -D` and run `gpstart`
+again.
+
 Segments log the statements dispatched by the coordinator, so add `credcheck`
 to `shared_preload_libraries` on segments too, otherwise the passwords aren't
 masked in their logs. The last-login history masks the passwords whatever
-`credcheck.no_password_logging` is. The arguments of `pg_check_password()`
-aren't masked.
-Only the messages written to the log are masked, the text of the statement
-itself is not, so the passwords are still shown in clear text in
-`pg_stat_activity` and in the query history of gpperfmon.
+`credcheck.no_password_logging` is.
+The passwords are still shown in clear text in `pg_stat_activity` while the
+statement is running, and in the query history of gpperfmon.
+
+The last-login history keeps the last statement of a session. The position of
+a statement in a query string holding several of them isn't known on
+Greengage 6, nor on Greengage 7 for the statements planned by GPORCA, so the
+whole query string is kept there.
+
+The views `pg_password_history`, `pg_banned_role` and `pg_lastlog` are granted
+to `pg_read_all_stats`, which Greengage 6 doesn't have, so only superusers can
+use them there. The `pg_banned_role` view shows the role in the `rolname`
+column on Greengage 6, where the `regrole` type of the `roleid` column doesn't
+exist.
 
 The password history is not replicated to the standby coordinator.
 `gpinitstandby` copies the `pg_password_history` file of the coordinator data
@@ -995,10 +1027,14 @@ shared memory only, so they are lost on restart and after `gpactivatestandby`.
 history to the new segments, they are removed there when the segment is
 started with credcheck in `shared_preload_libraries`.
 
+The changes of the password history are applied when the transaction is
+committed on the coordinator, and discarded when it is rolled back.
 Greengage 6 and 7 are based on PostgreSQL older than 14, where the password
-history holds HMAC-SHA256 hashes of the passwords salted with the role name, as
-upstream does on PostgreSQL 14 and later. A password history file with unsalted
-hashes, written by previous versions, is ignored and removed at startup.
+history holds HMAC-SHA256 hashes of the passwords salted with the OID of the
+role, as upstream does on PostgreSQL 14 and later. The entries written by
+credcheck 6.0, salted with the role name, still match until they leave the
+history or the role is renamed. A password history file with unsalted hashes,
+written by older versions, is ignored and removed at startup.
 
 ### [Authors](#authors)
 

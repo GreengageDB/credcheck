@@ -39,10 +39,12 @@ SELECT password_hash IS NOT NULL AS has_hash
  f
 (1 row)
 
-SELECT roleid, failure_count FROM pg_banned_role WHERE roleid = 'stats_target'::regrole;
-    roleid    | failure_count 
---------------+---------------
- stats_target |             1
+-- Greengage: the role of the view is roleid::regrole from Postgres 9.5 and
+-- rolname before, so find it in the row
+SELECT failure_count FROM pg_banned_role AS r WHERE r::text LIKE '(stats_target,%';
+ failure_count 
+---------------
+             1
 (1 row)
 
 -- but nothing can be changed

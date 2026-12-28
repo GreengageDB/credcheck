@@ -1,6 +1,7 @@
 LOAD 'credcheck';
 -- The superuser running the tests is not necessarily named postgres.
 SELECT current_user AS superuser \gset
+-- Greengage: let the roles of the test connect through the Unix socket
 SET credcheck.password_min_length = 8;
 --
 -- Issue #89: credcheck.disallow_change_password must only block a password
@@ -13,10 +14,11 @@ ERROR:  you are not allowed to change password.
 ALTER USER issue89 PASSWORD NULL;                     -- error, also a change
 ERROR:  you are not allowed to change password.
 ALTER USER issue89 CONNECTION LIMIT 5;                -- allowed
-ALTER USER issue89 BYPASSRLS;                         -- allowed
-SELECT rolconnlimit, rolbypassrls FROM pg_roles WHERE rolname = 'issue89';
- rolconnlimit | rolbypassrls 
---------------+--------------
+-- Greengage: BYPASSRLS appeared in Postgres 9.5
+ALTER USER issue89 CREATEDB;                          -- allowed
+SELECT rolconnlimit, rolcreatedb FROM pg_roles WHERE rolname = 'issue89';
+ rolconnlimit | rolcreatedb 
+--------------+-------------
             5 | t
 (1 row)
 
@@ -64,7 +66,7 @@ SELECT 1 AS after_password_change;
 
 \c - :superuser
 SELECT count(*) FROM pg_catalog.pg_db_role_setting
-  WHERE setrole = 'issue90'::regrole
+  WHERE setrole = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'issue90')
     AND 'credcheck_internal.force_change_password=true' = ANY(setconfig);
  count 
 -------
