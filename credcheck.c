@@ -42,9 +42,11 @@
 #endif
 #include "catalog/catalog.h"
 #include "catalog/indexing.h"
+#include "catalog/objectaccess.h"
 #include "catalog/pg_auth_members.h"
 #include "catalog/pg_authid.h"
 #include "catalog/pg_db_role_setting.h"
+#include "commands/extension.h"
 #include "commands/user.h"
 #include "common/int.h"
 #if PG_VERSION_NUM >= 140000
@@ -54,22 +56,37 @@
 #include "common/scram-common.h"
 #include "access/hash.h"
 #endif
+
+/*
+ * Compatibility with older PostgreSQL versions: pg_write_barrier() only
+ * exists since PostgreSQL 14, and palloc_extended()/MemoryContextAllocExtended()
+ * with MCXT_ALLOC_NO_OOM too. Without these fallbacks the
+ * library does not load (undefined symbol) or does not compile on PG 12/13.
+ */
+#if PG_VERSION_NUM < 140000 && !defined(MCXT_ALLOC_NO_OOM)
+#define MCXT_ALLOC_NO_OOM 0
+#define palloc_extended(size, flags) palloc(size)
+#define MemoryContextAllocExtended(cxt, size, flags) MemoryContextAlloc(cxt, size)
+#endif
+#ifndef pg_write_barrier
+#define pg_write_barrier() pg_compiler_barrier()
+#endif
 #include "common/sha2.h"
 #include "executor/spi.h"
 #include "libpq/auth.h"
+#include "libpq/crypt.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodes.h"
 #include "nodes/pg_list.h"
+#include "parser/parser.h"
+#if PG_VERSION_NUM < 150000
+#include "postmaster/autovacuum.h"
+#endif
 #include "postmaster/postmaster.h"
 #include "postmaster/bgworker.h"
-#if PG_VERSION_NUM < 150000
-/* autovacuum_max_workers and max_wal_senders, to compute MaxBackends */
-#include "postmaster/autovacuum.h"
-#if PG_VERSION_NUM >= 120000
 #include "replication/walsender.h"
-#endif
-#endif
+#include "pgtime.h"
 #include "storage/latch.h"
 #include "storage/proc.h"
 #include "storage/procarray.h"
@@ -88,6 +105,8 @@
 /* pg_write_barrier(), included by storage/lwlock.h in later versions */
 #include "port/atomics.h"
 #endif
+#include "storage/lmgr.h"
+#include "access/xact.h"
 #include "storage/shmem.h"
 #if PG_VERSION_NUM >= 140000
 #include "utils/wait_event.h"
@@ -97,6 +116,9 @@
 #include "libpq/pqsignal.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/formatting.h"
+#include "catalog/pg_collation.h"
+#include "mb/pg_wchar.h"
 #include "utils/datetime.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
@@ -154,6 +176,43 @@ check_coordinator(const char *funcname)
 #if PG_VERSION_NUM < 110000
 #define BasicOpenFile(fileName, fileFlags) \
 	BasicOpenFile(fileName, fileFlags, S_IRUSR | S_IWUSR)
+#endif
+
+/*
+ * Statements executed on behalf of a user: client connections, and background
+ * workers that run the SQL of a user (pg_cron, pg_dbms_job, ...).
+ */
+#if PG_VERSION_NUM >= 130000
+#define IN_BACKGROUND_WORKER	(MyBackendType == B_BG_WORKER)
+#else
+#define IN_BACKGROUND_WORKER	(IsBackgroundWorker)
+#endif
+#define IN_USER_SESSION \
+	((MyProcPort != NULL || IN_BACKGROUND_WORKER) && NOT_IN_PARALLEL_WORKER)
+
+#if PG_VERSION_NUM < 160000
+/*
+ * guc_malloc() is only exported by utils/guc.h since PostgreSQL 16. On older
+ * releases the "extra" data returned by a GUC check hook must be allocated
+ * with malloc() because guc.c releases it with free(). Provide a local
+ * equivalent with the same semantic (report at elevel and return NULL on
+ * out of memory).
+ */
+static void *
+guc_malloc(int elevel, size_t size)
+{
+	void	   *data;
+
+	/* Avoid unportable behavior of malloc(0) */
+	if (size == 0)
+		size = 1;
+	data = malloc(size);
+	if (data == NULL)
+		ereport(elevel,
+				(errcode(ERRCODE_OUT_OF_MEMORY),
+				 errmsg("out of memory")));
+	return data;
+}
 #endif
 
 /* Default passord encryption */
@@ -400,6 +459,7 @@ PG_MODULE_MAGIC;
 static check_password_hook_type prev_check_password_hook = NULL;
 static ProcessUtility_hook_type prev_ProcessUtility = NULL;
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
+static object_access_hook_type prev_object_access_hook = NULL;
 static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
 #if PG_VERSION_NUM >= 150000
 static shmem_request_hook_type prev_shmem_request_hook = NULL;
@@ -492,6 +552,7 @@ typedef struct pgafEntry
 	pgafHashKey key;			/* hash key of entry - MUST BE FIRST */
 	float failure_count;
 	TimestampTz banned_date;
+	TimestampTz last_failure;	/* used to evict an entry when the cache is full */
 } pgafEntry;
 
 /* Global shared state */
@@ -510,6 +571,8 @@ extern void _PG_init(void);
 extern void _PG_fini(void);
 static void cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO);
 static void cc_ExecutorStart(QueryDesc *queryDesc, int eflags);
+static void cc_object_access(ObjectAccessType access, Oid classId, Oid objectId,
+							 int subId, void *arg);
 
 static void flush_password_history(void);
 static pgphEntry *pgph_entry_alloc(pgphHashKey *key, TimestampTz password_date);
@@ -521,9 +584,9 @@ static pgphEntry *pgph_tab_find(pgphHashKey *key);
 static pgphEntry *pgph_tab_enter(pgphHashKey *key, bool *found);
 static void pgph_tab_remove(pgphHashKey *key);
 static void pgph_tab_rekey(pgphEntry *entry, pgphHashKey *newkey);
-static int32 pgph_tab_count(void);
 static void pgph_msync(int flags);
 static pgphEntry *pgph_slurp_legacy(int32 *n_out);
+static pgphEntry *pgph_slurp_resized(int32 *n_out);
 static pgafEntry *pgaf_entry_alloc(pgafHashKey *key, float failure_count);
 #if PG_VERSION_NUM >= 150000
 static void pghist_shmem_request(void);
@@ -540,7 +603,11 @@ static void lastlog_init_header(void);
 static void lastlog_append_marker(LastlogType type);
 static void lastlog_record_login(Port *port);
 static void lastlog_finalize_session(int code, Datum arg);
-static void lastlog_track_last_query(const char *query_string);
+static void lastlog_track_last_query(const char *query_string, int location, int len);
+static bool query_has_password(const char *s);
+static void mask_passwords(char *s);
+/* nesting level of utility statements being executed (lastlog tracking) */
+static int ll_utility_depth = 0;
 static void lastlog_msync(int flags);
 PGDLLEXPORT void lastlog_bgworker_main(Datum main_arg);
 static void lastlog_bgworker_shutdown(int code, Datum arg);
@@ -549,15 +616,19 @@ static int  entry_cmp(const void *lhs, const void *rhs);
 static Size pgph_memsize(void);
 static void pg_password_history_internal(FunctionCallInfo fcinfo);
 static void fix_log(ErrorData *edata);
-static bool query_has_password(const char *s);
-static void mask_passwords(char *s);
 static Size pgaf_memsize(void);
 static void credcheck_max_auth_failure(Port *port, int status);
 static float get_auth_failure(const char *username, Oid userid, int status);
 static float save_auth_failure(Port *port, Oid userid);
 static void remove_auth_failure(const char *username, Oid userid);
+#if PG_VERSION_NUM >= 120000
+static void pgaf_forget_role(Oid roleid);
+#endif
 static void pg_banned_role_internal(FunctionCallInfo fcinfo);
 static void set_force_change_password(Oid databaseid, Oid roleid, char *valuestr);
+static void fc_xact_callback(XactEvent event, void *arg);
+static void fc_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+								SubTransactionId parentSubid, void *arg);
 
 /* Username flags*/
 static int username_min_length = 1;
@@ -572,6 +643,35 @@ static bool username_contain_password = true;
 static bool username_ignore_case = false;
 static char *username_whitelist = NULL;
 static char *max_auth_whitelist = NULL;
+/*
+ * Roles listed in credcheck.whitelist_password_valid are exempted from the
+ * VALID UNTIL policy (password_valid_until, password_valid_min and
+ * password_valid_max) but are still subject to all other checks (issue #96).
+ */
+static char *password_valid_whitelist = NULL;
+
+/*
+ * Login time restrictions: credcheck.login_denied_hours,
+ * credcheck.login_denied_days and credcheck.whitelist_login_time.
+ * The raw strings are parsed once by the check hooks into the structures
+ * below (GUC "extra" data), so nothing is parsed at login time.
+ */
+#define LT_MAX_RANGES	64
+typedef struct LoginDeniedHours
+{
+	int		nranges;
+	struct
+	{
+		int		start;		/* minutes since midnight, inclusive */
+		int		end;		/* minutes since midnight, exclusive */
+	}		ranges[FLEXIBLE_ARRAY_MEMBER];
+} LoginDeniedHours;
+
+static char *login_denied_hours = NULL;
+static char *login_denied_days = NULL;
+static char *login_time_whitelist = NULL;
+static LoginDeniedHours *login_denied_hours_parsed = NULL;
+static int	login_denied_days_mask = 0;	/* bit n set = tm_wday n denied, 0 = sunday */
 
 /* Password flags*/
 static int password_min_length = 1;
@@ -591,8 +691,17 @@ static int password_valid_max = 0;
 static int auth_delay_milliseconds = 0;
 static bool password_change_first_login = false;
 static bool force_change_password = false;
+
+/*
+ * Nesting level of the transaction in which the session has done its forced
+ * password change, 0 when there is none. The restriction is lifted when that
+ * transaction commits, see fc_xact_callback().
+ */
+static int	fc_lift_nestlevel = 0;
 static bool disallow_change_password = false;
 static bool superuser_nocheck = false;
+/* true while a statement exempted by superuser_nocheck is executed */
+static bool nocheck_running = false;
 
 /*
  password_reuse_history:
@@ -607,17 +716,25 @@ char *str_to_sha256(const char *str, const char *salt);
 
 bool check_whitelist(char **newval, void **extra, GucSource source);
 bool is_in_whitelist(char *username, char *whitelist);
+static bool check_login_denied_hours(char **newval, void **extra, GucSource source);
+static void assign_login_denied_hours(const char *newval, void *extra);
+static bool check_login_denied_days(char **newval, void **extra, GucSource source);
+static void assign_login_denied_days(const char *newval, void *extra);
+static void check_login_time(Port *port);
 
+/*
+ * Lower-case a string following the database collation, as lower() does, so
+ * that multibyte characters are handled as characters (issue #91). Only the
+ * first 'max' characters are kept.
+ */
 static char *to_nlower(const char *str, size_t max) {
   char *lower_str;
-  int i = 0;
 
-  lower_str = (char *) palloc(strlen(str) + 1);
+  lower_str = str_tolower(str, strlen(str), DEFAULT_COLLATION_OID);
 
-  for (const char *p = str; *p && i < max; p++) {
-    lower_str[i++] = tolower(*p);
-  }
-  lower_str[i] = '\0';
+  if (max < INT_MAX && (size_t) pg_mbstrlen(lower_str) > max)
+    lower_str[pg_mbcharcliplen(lower_str, strlen(lower_str), (int) max)] = '\0';
+
   return lower_str;
 }
 
@@ -641,61 +758,73 @@ static bool str_contains(const char *chars, const char *str) {
     return found;
 }
 
+/*
+ * Count the lower case, upper case, digit and other characters of a string in
+ * the database encoding. A multibyte character is counted once (issue #91): it
+ * is a lower or upper case letter when the case mapping of the database
+ * collation changes it, as lower()/upper() do, otherwise a special character.
+ */
 static void check_str_counters(const char *str, int *lower, int *upper,
 				int *digit, int *special) {
-  for (const char *i = str; *i; i++) {
-    if (islower(*i)) {
-      (*lower)++;
-    } else if (isupper(*i)) {
-      (*upper)++;
-    } else if (isdigit(*i)) {
-      (*digit)++;
+  int len;
+
+  for (const char *i = str; *i; i += len) {
+    len = pg_mblen(i);
+
+    if (len == 1) {
+      unsigned char c = (unsigned char) *i;
+
+      if (islower(c)) {
+        (*lower)++;
+      } else if (isupper(c)) {
+        (*upper)++;
+      } else if (isdigit(c)) {
+        (*digit)++;
+      } else {
+        (*special)++;
+      }
     } else {
-      (*special)++;
+      char *lc = str_tolower(i, len, DEFAULT_COLLATION_OID);
+      char *uc = str_toupper(i, len, DEFAULT_COLLATION_OID);
+      bool is_lc = (strlen(lc) == (size_t) len && memcmp(lc, i, len) == 0);
+      bool is_uc = (strlen(uc) == (size_t) len && memcmp(uc, i, len) == 0);
+
+      if (is_lc && !is_uc) {
+        (*lower)++;
+      } else if (is_uc && !is_lc) {
+        (*upper)++;
+      } else {
+        (*special)++;
+      }
+      pfree(lc);
+      pfree(uc);
     }
   }
 }
 
+/*
+ * Return true when a character is repeated consecutively more than max_repeat
+ * times. Characters are compared as a whole, not byte per byte, so that
+ * repeated multibyte characters are detected and a multibyte character made of
+ * identical bytes is not seen as a repetition (issue #91).
+ */
 static bool char_repeat_exceeds(const char *str, int max_repeat) {
-  int occurred = 1;
-  size_t len = strlen(str);
+  const char *prev = NULL;
+  int prevlen = 0;
+  int occurred = 0;
 
-  /*if string has only one character, then no need to proceed further*/
-  if (len==1) {
-	  return false;
-  }
+  for (const char *p = str; *p; p += prevlen) {
+    int len = pg_mblen(p);
 
-  for (size_t i = 0; i < len;) {
-    occurred = 1;
-    /*first character = str[i]
-     second character = str[i+1]
-     search for an adjacent repeated characters
-     for example, in this string "weekend summary"
-     search for the series "ee", "mm"
-     */
-    for (size_t j = (i + 1), k = 1; j < len; j++, k++) {
-      /* character matched*/
-      if (str[i] == str[j]) {
-	/* is the previous, current character positions are adjacent*/
-	if (i + k == j) {
-	  occurred++;
-	  if (occurred > max_repeat) {
-	    return true;
-	  }
-	}
-      }
-
-      /* if we reach an end of the string, no need to process further*/
-      if (j + 1 == len) {
-	return false;
-      }
-
-      /* if the characters are not equal then point "i" to "j"*/
-      if (str[i] != str[j]) {
-	i = j;
-	break;
-      }
+    if (prev != NULL && len == prevlen && memcmp(prev, p, len) == 0) {
+      occurred++;
+      if (occurred > max_repeat)
+        return true;
+    } else {
+      occurred = 1;
     }
+    prev = p;
+    prevlen = len;
   }
   return false;
 }
@@ -731,8 +860,8 @@ username_check(const char *username, const char *password)
 		tmp_not_contains = pstrdup(username_not_contain);
 	}
 
-	/* Rule 1: username length */
-	if (strnlen(tmp_user, INT_MAX) < username_min_length)
+	/* Rule 1: username length, in characters */
+	if (pg_mbstrlen(tmp_user) < username_min_length)
 	{
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
@@ -906,8 +1035,12 @@ is_in_whitelist(char *username, char *whitelist)
 	{
 		char	*tok = (char *) lfirst(l);
 
-		/* the username is in the list */
-		if (pg_strcasecmp(tok, username) == 0)
+		/*
+		 * The username is in the list. SplitIdentifierString() has converted
+		 * the names to lower case unless they are double quoted, like the SQL
+		 * identifiers: "ALICE" is not the role alice (issue #119).
+		 */
+		if (strcmp(tok, username) == 0)
 		{
 			list_free(elemlist);
 			pfree(rawstring);
@@ -919,6 +1052,274 @@ is_in_whitelist(char *username, char *whitelist)
 	pfree(rawstring);
 
 	return false;
+}
+
+/*
+ * Parse one "HH:MM" token; "24:00" is only accepted when allow_24 is true.
+ * Returns the number of minutes since midnight or -1 on error.
+ */
+static int
+parse_hhmm(const char *str, bool allow_24)
+{
+	int		h, m, n = 0;
+
+	if (strlen(str) != 5 || !isdigit((unsigned char) str[0]) ||
+		!isdigit((unsigned char) str[1]) || str[2] != ':' ||
+		!isdigit((unsigned char) str[3]) || !isdigit((unsigned char) str[4]))
+		return -1;
+	if (sscanf(str, "%2d:%2d%n", &h, &m, &n) != 2 || n != 5)
+		return -1;
+	if (m > 59)
+		return -1;
+	if (h == 24 && m == 0 && allow_24)
+		return 24 * 60;
+	if (h > 23)
+		return -1;
+	return h * 60 + m;
+}
+
+static bool
+check_login_denied_hours(char **newval, void **extra, GucSource source)
+{
+	char	   *rawstring;
+	List	   *elemlist;
+	ListCell   *l;
+	LoginDeniedHours *parsed;
+	int			starts[LT_MAX_RANGES];
+	int			ends[LT_MAX_RANGES];
+	int			i = 0;
+
+	rawstring = pstrdup(*newval);
+	if (!SplitIdentifierString(rawstring, ',', &elemlist))
+	{
+		GUC_check_errdetail("List syntax is invalid.");
+		pfree(rawstring);
+		list_free(elemlist);
+		return false;
+	}
+	if (list_length(elemlist) > LT_MAX_RANGES)
+	{
+		GUC_check_errdetail("At most %d time ranges are allowed.", LT_MAX_RANGES);
+		pfree(rawstring);
+		list_free(elemlist);
+		return false;
+	}
+
+	foreach(l, elemlist)
+	{
+		char	   *tok = (char *) lfirst(l);
+		char	   *dash = strchr(tok, '-');
+		int			start, end;
+
+		if (dash == NULL)
+			start = end = -1;
+		else
+		{
+			*dash = '\0';
+			start = parse_hhmm(tok, false);
+			end = parse_hhmm(dash + 1, true);
+			*dash = '-';
+		}
+		if (start < 0 || end < 0)
+		{
+			GUC_check_errdetail("Invalid time range \"%s\", expected HH:MM-HH:MM.", tok);
+			pfree(rawstring);
+			list_free(elemlist);
+			return false;
+		}
+		if (start == end)
+		{
+			GUC_check_errdetail("Time range \"%s\" is empty, use 00:00-24:00 for a whole day.", tok);
+			pfree(rawstring);
+			list_free(elemlist);
+			return false;
+		}
+		starts[i] = start;
+		ends[i] = end;
+		i++;
+	}
+	pfree(rawstring);
+	list_free(elemlist);
+
+	/*
+	 * Allocate the result only once the whole value is known to be valid:
+	 * guc_malloc() memory must not be released with free() from PostgreSQL 16
+	 * on (it lives in a GUC memory context), so never allocate before an
+	 * error exit.
+	 */
+	parsed = (LoginDeniedHours *) guc_malloc(LOG,
+						offsetof(LoginDeniedHours, ranges) +
+						Max(i, 1) * sizeof(parsed->ranges[0]));
+	if (parsed == NULL)
+		return false;
+	parsed->nranges = i;
+	while (--i >= 0)
+	{
+		parsed->ranges[i].start = starts[i];
+		parsed->ranges[i].end = ends[i];
+	}
+	*extra = (void *) parsed;
+	return true;
+}
+
+static void
+assign_login_denied_hours(const char *newval, void *extra)
+{
+	login_denied_hours_parsed = (LoginDeniedHours *) extra;
+}
+
+/* Return the tm_wday number (0 = sunday) of a day name, or -1 */
+static int
+parse_weekday(const char *str)
+{
+	static const char *const short_names[] = {"sun", "mon", "tue", "wed", "thu", "fri", "sat"};
+	static const char *const long_names[] = {"sunday", "monday", "tuesday",
+		"wednesday", "thursday", "friday", "saturday"};
+	int		d;
+
+	for (d = 0; d < 7; d++)
+	{
+		if (pg_strcasecmp(str, short_names[d]) == 0 ||
+			pg_strcasecmp(str, long_names[d]) == 0)
+			return d;
+	}
+	return -1;
+}
+
+static bool
+check_login_denied_days(char **newval, void **extra, GucSource source)
+{
+	char	   *rawstring;
+	List	   *elemlist;
+	ListCell   *l;
+	int			mask = 0;
+	int		   *parsed;
+
+	rawstring = pstrdup(*newval);
+	if (!SplitIdentifierString(rawstring, ',', &elemlist))
+	{
+		GUC_check_errdetail("List syntax is invalid.");
+		pfree(rawstring);
+		list_free(elemlist);
+		return false;
+	}
+
+	foreach(l, elemlist)
+	{
+		char	   *tok = (char *) lfirst(l);
+		char	   *dash = strchr(tok, '-');
+		int			first, last;
+
+		if (dash != NULL)
+		{
+			*dash = '\0';
+			first = parse_weekday(tok);
+			last = parse_weekday(dash + 1);
+			*dash = '-';
+		}
+		else
+			first = last = parse_weekday(tok);
+
+		if (first < 0 || last < 0)
+		{
+			GUC_check_errdetail("Invalid week day \"%s\", expected mon, tue, wed, thu, fri, sat, sun or a range like mon-fri.", tok);
+			pfree(rawstring);
+			list_free(elemlist);
+			return false;
+		}
+		/* a range can wrap around the end of the week, e.g. fri-mon */
+		for (;;)
+		{
+			mask |= (1 << first);
+			if (first == last)
+				break;
+			first = (first + 1) % 7;
+		}
+	}
+	pfree(rawstring);
+	list_free(elemlist);
+
+	parsed = (int *) guc_malloc(LOG, sizeof(int));
+	if (parsed == NULL)
+		return false;
+	*parsed = mask;
+	*extra = (void *) parsed;
+	return true;
+}
+
+static void
+assign_login_denied_days(const char *newval, void *extra)
+{
+	login_denied_days_mask = extra ? *((int *) extra) : 0;
+}
+
+/*
+ * Reject the connection with a FATAL error if the current day or time is
+ * denied by credcheck.login_denied_days or credcheck.login_denied_hours.
+ * Replication connections (physical and logical walsenders) are never
+ * refused, and roles listed in credcheck.whitelist_login_time are exempted.
+ * The current time is evaluated in the server timezone (the timezone set in
+ * the configuration); client-supplied settings are not applied yet when the
+ * authentication hook is called.
+ */
+static void
+check_login_time(Port *port)
+{
+	pg_time_t	now;
+	struct pg_tm *tm;
+	int			minutes;
+	int			i;
+	static const char *const day_names[] = {"sun", "mon", "tue", "wed", "thu", "fri", "sat"};
+
+	if (login_denied_days_mask == 0 &&
+		(login_denied_hours_parsed == NULL || login_denied_hours_parsed->nranges == 0))
+		return;
+
+	/* never block replication */
+	if (am_walsender)
+		return;
+
+	if (port->user_name == NULL ||
+		is_in_whitelist(port->user_name, login_time_whitelist))
+		return;
+
+	now = timestamptz_to_time_t(GetCurrentTimestamp());
+	tm = pg_localtime(&now, session_timezone);
+	if (tm == NULL)
+		return;
+	minutes = tm->tm_hour * 60 + tm->tm_min;
+
+	if (login_denied_days_mask & (1 << tm->tm_wday))
+		ereport(FATAL,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("rejecting connection, user '%s' is not allowed to connect at this time",
+						port->user_name),
+				 errdetail_log("Logins are denied on %s by credcheck.login_denied_days.",
+							   day_names[tm->tm_wday])));
+
+	if (login_denied_hours_parsed == NULL)
+		return;
+
+	for (i = 0; i < login_denied_hours_parsed->nranges; i++)
+	{
+		int		start = login_denied_hours_parsed->ranges[i].start;
+		int		end = login_denied_hours_parsed->ranges[i].end;
+		bool	denied;
+
+		if (start < end)
+			denied = (minutes >= start && minutes < end);
+		else					/* range crossing midnight */
+			denied = (minutes >= start || minutes < end);
+
+		if (denied)
+			ereport(FATAL,
+					(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+					 errmsg("rejecting connection, user '%s' is not allowed to connect at this time",
+							port->user_name),
+					 errdetail_log("Logins are denied from %02d:%02d to %02d:%02d by credcheck.login_denied_hours, server time is %02d:%02d.",
+								   start / 60, start % 60, end / 60, end % 60,
+								   tm->tm_hour, tm->tm_min)));
+	}
 }
 
 
@@ -954,8 +1355,8 @@ static void password_check(const char *username, const char *password)
 		tmp_not_contains = pstrdup(password_not_contain);
 	}
 
-	/* Rule 1: password length */
-	if (strnlen(tmp_pass, INT_MAX) < password_min_length)
+	/* Rule 1: password length, in characters */
+	if (pg_mbstrlen(tmp_pass) < password_min_length)
 	{
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
@@ -1206,7 +1607,7 @@ password_guc(void)
 				gettext_noop("force use of VALID UNTIL clause in CREATE ROLE statement"
 					" with a maximum number of days"),
 				NULL, &password_valid_max, 0, 0, INT_MAX,
-				PGC_SUSET, 1, NULL, NULL, NULL);
+				PGC_SUSET, 0, NULL, NULL, NULL);
 
 	DefineCustomIntVariable("credcheck.password_valid_warning",
 				gettext_noop("throw a warning N days before the password expires"),
@@ -1220,7 +1621,9 @@ password_guc(void)
 
 	DefineCustomBoolVariable("credcheck_internal.force_change_password",
 				gettext_noop("force the user to change his password"),
-				NULL, &force_change_password, false, PGC_SUSET, 0,
+				NULL, &force_change_password, false, PGC_SUSET,
+				/* DISCARD ALL must not bring back the value set at login */
+				GUC_NO_RESET_ALL,
 				NULL, NULL, NULL);
 
 	DefineCustomBoolVariable("credcheck.disallow_change_password",
@@ -1240,6 +1643,16 @@ password_guc(void)
  * WAL emission helpers.  Each one inserts a single fixed-size record
  * describing a mutation of the in-memory password history hash, so that
  * the change can be replayed on a standby through credcheck_rmgr_redo().
+ *
+ * After a crash the records are replayed since the last checkpoint over a
+ * store that already contains the changes, more recent ones included. The
+ * records must therefore give the final state of the entries they are about:
+ * the entry exists with this date, or does not exist. The removal of all the
+ * entries of a role is safe too, the ones added later have their own record.
+ * A rename is written as the removal and the addition of each entry, and a
+ * change of date as an addition: RENAME and TIMESTAMP records applied to "all
+ * the entries of a role" were also changing the entries added later. They are
+ * no longer written, but still replayed.
  *
  * Callers must hold pgph->lock in exclusive mode.
  */
@@ -1287,20 +1700,6 @@ credcheck_xlog_pwd_remove_user(const char *rolename)
 }
 
 static void
-credcheck_xlog_pwd_rename(const char *oldname, const char *newname)
-{
-	xl_credcheck_pwd_rename xlrec;
-
-	memset(&xlrec, 0, sizeof(xlrec));
-	strlcpy(xlrec.oldname, oldname, NAMEDATALEN);
-	strlcpy(xlrec.newname, newname, NAMEDATALEN);
-
-	XLogBeginInsert();
-	XLogRegisterData((char *) &xlrec, sizeof(xlrec));
-	(void) XLogInsert(RM_CREDCHECK_ID, XLOG_CREDCHECK_PWD_RENAME);
-}
-
-static void
 credcheck_xlog_pwd_reset(const char *rolename)
 {
 	xl_credcheck_pwd_reset xlrec;
@@ -1322,22 +1721,6 @@ credcheck_xlog_pwd_reset(const char *rolename)
 	 * record promptly.
 	 */
 	XLogFlush(XLogInsert(RM_CREDCHECK_ID, XLOG_CREDCHECK_PWD_RESET));
-}
-
-static void
-credcheck_xlog_pwd_timestamp(const char *rolename, TimestampTz new_timestamp)
-{
-	xl_credcheck_pwd_timestamp xlrec;
-
-	memset(&xlrec, 0, sizeof(xlrec));
-	strlcpy(xlrec.rolename, rolename, NAMEDATALEN);
-	xlrec.new_timestamp = new_timestamp;
-
-	XLogBeginInsert();
-	XLogRegisterData((char *) &xlrec, sizeof(xlrec));
-
-	/* See credcheck_xlog_pwd_reset() for why we flush. */
-	XLogFlush(XLogInsert(RM_CREDCHECK_ID, XLOG_CREDCHECK_PWD_TIMESTAMP));
 }
 
 /*
@@ -1362,13 +1745,17 @@ credcheck_rmgr_redo(XLogReaderState *record)
 		case XLOG_CREDCHECK_PWD_ADD:
 		{
 			pgphHashKey key;
+			pgphEntry  *entry;
 			xl_credcheck_pwd_add *xlrec = (xl_credcheck_pwd_add *) rec;
 
 			memset(&key, 0, sizeof(key));
 			strlcpy(key.rolename, xlrec->rolename, NAMEDATALEN);
 			strlcpy(key.password_hash, xlrec->password_hash,
 					PG_SHA256_DIGEST_STRING_LENGTH);
-			(void) pgph_entry_alloc(&key, xlrec->password_date);
+			entry = pgph_entry_alloc(&key, xlrec->password_date);
+			/* the entry can exist with another date */
+			if (entry != NULL)
+				entry->password_date = xlrec->password_date;
 			break;
 		}
 		case XLOG_CREDCHECK_PWD_REMOVE:
@@ -1549,63 +1936,6 @@ credcheck_rmgr_identify(uint8 info)
 }
 #endif		/* PG_VERSION_NUM >= 150000 */
 
-static void
-save_password_in_history(const char *username, const char *password)
-{
-	char	*encrypted_password;
-	pgphHashKey key;
-	pgphEntry  *entry;
-	TimestampTz dt_now = GetCurrentTimestamp();
-
-	Assert(username != NULL);
-	Assert(password != NULL);
-
-	if (password_reuse_history == 0 && password_reuse_interval == 0)
-		return;
-
-	/* Safety check... */
-	if (!pgph || !pgph_hash)
-		return;
-
-	/* Encrypt the password to the requested format. */
-	encrypted_password = str_to_sha256(password, username);
-
-	/* Store the password into share memory and password history file */
-	/* Set up key for hashtable search */
-	strcpy(key.rolename, username) ;
-	strcpy(key.password_hash, encrypted_password);
-
-	/* Lookup the hash table entry with exclusive lock. */
-	LWLockAcquire(pgph->lock, LW_EXCLUSIVE);
-
-	/* Create new entry, if not present */
-	entry = pgph_tab_find(&key);
-	if (!entry)
-	{
-		dt_now = GetCurrentTimestamp();
-
-		elog(DEBUG1, "Add new entry in history hash table: (%s, '%s', '%s')",
-							username, encrypted_password,
-							timestamptz_to_str(dt_now));
-
-		/* OK to create a new hashtable entry */
-		entry = pgph_entry_alloc(&key, dt_now);
-
-		/* Flush the new entry to disk */
-		if (entry)
-		{
-#if PG_VERSION_NUM >= 150000
-			credcheck_xlog_pwd_add(username, encrypted_password, dt_now);
-#endif
-			elog(DEBUG1, "entry added, flush change to disk");
-			flush_password_history();
-		}
-	}
-
-	LWLockRelease(pgph->lock);
-
-	pfree(encrypted_password);
-}
 
 static void
 rename_user_in_history(const char *username, const char *newname)
@@ -1614,9 +1944,12 @@ rename_user_in_history(const char *username, const char *newname)
 	int32	_i;
 	int	 num_changed = 0;
 
-	if (password_reuse_history == 0 && password_reuse_interval == 0)
-		return;
-
+	/*
+	 * Always follow the role, even when the reuse policy is not enabled in
+	 * this session: the policy GUCs can be set per role or per session, and
+	 * entries left behind would be inherited by a future role with the same
+	 * name.
+	 */
 	Assert(username != NULL);
 	Assert(newname != NULL);
 
@@ -1640,6 +1973,10 @@ rename_user_in_history(const char *username, const char *newname)
 			memset(&key, 0, sizeof(key));
 			strcpy(key.rolename, newname) ;
 			strcpy(key.password_hash, entry->key.password_hash);
+#if PG_VERSION_NUM >= 150000
+			credcheck_xlog_pwd_remove(username, key.password_hash);
+			credcheck_xlog_pwd_add(newname, key.password_hash, entry->password_date);
+#endif
 			pgph_tab_rekey(entry, &key);
 			num_changed++;
 		}
@@ -1647,9 +1984,6 @@ rename_user_in_history(const char *username, const char *newname)
 
 	if (num_changed > 0)
 	{
-#if PG_VERSION_NUM >= 150000
-		credcheck_xlog_pwd_rename(username, newname);
-#endif
 		elog(DEBUG1, "%d entries in paswword history hash table have been mofidied for user %s",
 													num_changed,
 													username);
@@ -1678,128 +2012,6 @@ entry_cmp(const void *lhs, const void *rhs)
 		return 0;
 }
 
-static void
-remove_password_from_history(const char *username, const char *password, int numentries)
-{
-	char	 *encrypted_password;
-	int32	 num_entries;
-	int32	 num_user_entries = 0;
-	int32	 num_removed = 0;
-	pgphEntry    *entry;
-	pgphEntry   **entries;
-	int	   i = 0;
-
-
-	if (password_reuse_history == 0 && password_reuse_interval == 0)
-		return;
-
-	Assert(username != NULL);
-	Assert(password != NULL);
-
-	/* Safety check ... shouldn't get here unless shmem is set up. */
-	if (!pgph || !pgph_hash)
-		return;
-
-	/* Encrypt the password to the requested format. */
-	encrypted_password = str_to_sha256(password, username);
-
-	elog(DEBUG1, "attempting to remove historized password = '%s' for user = '%s'", encrypted_password, username);
-
-	LWLockAcquire(pgph->lock, LW_EXCLUSIVE);
-
-	num_entries = pgph_tab_count();
-
-	entries = palloc((num_entries > 0 ? num_entries : 1) * sizeof(pgphEntry *));
-
-	/* stores entries related to the username to be sorted by date */
-	{
-		int32   _i;
-
-		for (_i = 0; _i < (int32) pgph_hdr->capacity; _i++)
-		{
-			if (!pgph_slots[_i].used)
-				continue;
-			entry = &pgph_slots[_i].entry;
-			if (strcmp(entry->key.rolename, username) == 0)
-				entries[i++] = entry;
-		}
-	}
-
-	if (i == 0)
-	{
-		elog(DEBUG1, "no entry in the history for user: %s", username);
-
-		LWLockRelease(pgph->lock);
-
-		pfree(entries);
-
-		return;
-	}
-
-	num_user_entries = i;
-
-	/* Sort into increasing order by date */
-	qsort(entries, i, sizeof(pgphEntry *), entry_cmp);
-
-	/*
-	 * Remove the oldest tuples when password_reuse_history is reached
-	 * until password_reuse_history size is respected for this user,
-	 * except if password_reuse_interval is enabled and not reached.
-	 *
-	 * A ascending index must exits on the date column of the table,
-	 * we use this index to treat the oldest entries first in the scan.
-	 */
-	for (i = 0; i < num_user_entries; i++)
-	{
-		bool keep = false;
-
-		/* if we have a retention delay remove entries that has expired */
-		if (password_reuse_interval > 0)
-		{
-			TimestampTz     dt_now = GetCurrentTimestamp();
-			float8	  result;
-
-			result = ((float8) (dt_now - entries[i]->password_date)) / 1000000.0; /* in seconds */
-			result /= 86400; /* in days */
-
-			elog(DEBUG1, "password_reuse_interval: %d, entry age: %d",
-										password_reuse_interval,
-										(int) result);
-			/*
-			 * When the delay have not expired, keep the entry if the
-			 * number of entry exceed password_reuse_history
-			 */
-			if (password_reuse_interval >= (int) result)
-				keep = true;
-			else
-				elog(DEBUG1, "remove_password_from_history(): this history entry has expired");
-		}
-
-		if (!keep)
-		{
-			/* we need to remove the entries that exceed history size */
-			if ((num_user_entries - i) >= password_reuse_history)
-			{
-#if PG_VERSION_NUM >= 150000
-				credcheck_xlog_pwd_remove(entries[i]->key.rolename,
-										  entries[i]->key.password_hash);
-#endif
-				elog(DEBUG1, "removing entry %d from the history (%s, %s)", i,
-											entries[i]->key.rolename,
-											entries[i]->key.password_hash);
-				pgph_tab_remove(&entries[i]->key);
-				num_removed++;
-			}
-		}
-	}
-	pfree(entries);
-
-	/* Flush the new entry to disk */
-	if (num_removed > 0)
-		flush_password_history();
-
-	LWLockRelease(pgph->lock);
-}
 
 static void
 remove_user_from_history(const char *username)
@@ -1808,9 +2020,12 @@ remove_user_from_history(const char *username)
 	pgphEntry  *entry;
 	int32	_i;
 
-	if (password_reuse_history == 0 && password_reuse_interval == 0)
-		return;
-
+	/*
+	 * Always follow the role, even when the reuse policy is not enabled in
+	 * this session: the policy GUCs can be set per role or per session, and
+	 * entries left behind would be inherited by a future role with the same
+	 * name.
+	 */
 	Assert(username != NULL);
 
 	/* Safety check ... shouldn't get here unless shmem is set up. */
@@ -1847,15 +2062,550 @@ remove_user_from_history(const char *username)
 	LWLockRelease(pgph->lock);
 }
 
-/* Check if the password can be reused */
-static bool
-check_password_reuse(const char *username, const char *password)
+/*
+ * Transactional password history.
+ *
+ * CREATE/ALTER/RENAME/DROP ROLE do not change the shared password history
+ * directly: they queue operations in a backend-local list that is applied, in
+ * order, once the transaction is committed (XACT_EVENT_COMMIT) and discarded
+ * when it aborts. Each operation records the nesting level of the
+ * (sub)transaction that queued it, so that ROLLBACK TO SAVEPOINT and PL/pgSQL
+ * exception blocks discard their own operations only.
+ *
+ * The reuse check of a password reads the committed history with the pending
+ * operations of the current transaction replayed over it, so that a
+ * transaction sees its own changes (for example DROP ROLE x then CREATE ROLE x
+ * in the same transaction).
+ */
+typedef enum PhOpKind
 {
-	int	   count_in_history = 0;
-	pgphEntry    *entry;
-	bool	  found = false;
-	char	 *encrypted_password;
-	int32	 _i;
+	PH_OP_SAVE,					/* trim the role's history then add a password */
+	PH_OP_RENAME,				/* move the history of a role to a new name */
+	PH_OP_DROP					/* remove the history of a role */
+} PhOpKind;
+
+typedef struct PhPendingOp
+{
+	PhOpKind	kind;
+	int			nestlevel;		/* (sub)transaction that queued the operation */
+	char		rolename[NAMEDATALEN];
+	char		newname[NAMEDATALEN];	/* PH_OP_RENAME */
+	Oid			roleid;			/* PH_OP_DROP */
+	char		password_hash[PG_SHA256_DIGEST_STRING_LENGTH];	/* PH_OP_SAVE */
+	TimestampTz date;			/* PH_OP_SAVE: date of the password change */
+	int			reuse_history;	/* PH_OP_SAVE: policy when it was queued */
+	int			reuse_interval;
+} PhPendingOp;
+
+/* Pending operations of the current transaction, in TopTransactionContext */
+static List *ph_pending = NIL;
+
+/* Copy of a history entry, used to replay the pending operations locally */
+typedef struct PhLocalEntry
+{
+	char		rolename[NAMEDATALEN];
+	char		password_hash[PG_SHA256_DIGEST_STRING_LENGTH];
+	TimestampTz date;
+	bool		used;
+} PhLocalEntry;
+
+/*
+ * Decide which entries of a role must be removed before a new password is
+ * added: the oldest entries beyond credcheck.password_reuse_history, except
+ * those still within credcheck.password_reuse_interval days. 'dates' is sorted
+ * into increasing order. This is the rule credcheck has always applied.
+ */
+static void
+ph_trim_select(const TimestampTz *dates, int n, int reuse_history,
+			   int reuse_interval, TimestampTz now, bool *remove)
+{
+	int			i;
+
+	for (i = 0; i < n; i++)
+	{
+		bool		keep = false;
+
+		remove[i] = false;
+
+		/* if we have a retention delay keep the entries that have not expired */
+		if (reuse_interval > 0)
+		{
+			float8		age;
+
+			age = ((float8) (now - dates[i])) / 1000000.0;	/* in seconds */
+			age /= 86400;	/* in days */
+			if (reuse_interval >= (int) age)
+				keep = true;
+		}
+
+		/* remove the entries that exceed the history size */
+		if (!keep && (n - i) >= reuse_history)
+			remove[i] = true;
+	}
+}
+
+/* qsort comparator on slot numbers: by role, then oldest password first */
+static int
+ph_slot_cmp(const void *lhs, const void *rhs)
+{
+	const pgphEntry *l = &pgph_slots[*(const int32 *) lhs].entry;
+	const pgphEntry *r = &pgph_slots[*(const int32 *) rhs].entry;
+	int			cmp = strcmp(l->key.rolename, r->key.rolename);
+
+	if (cmp != 0)
+		return cmp;
+	if (l->password_date != r->password_date)
+		return (l->password_date < r->password_date) ? -1 : 1;
+	return 0;
+}
+
+/*
+ * Make room in a full history: remove the oldest password of the role that has
+ * the most entries. With credcheck.password_reuse_interval a role can add as
+ * many passwords as it wants, it must not prevent the ones of the other roles
+ * from being saved. The caller holds pgph->lock exclusively and the transaction
+ * is committed: no error is allowed.
+ */
+static void
+ph_evict_oldest(void)
+{
+	int32	   *idx;
+	int32		n = 0;
+	int32		i;
+	int32		start = 0;
+	int32		victim = -1;
+	int32		most = 0;
+	pgphEntry  *entry;
+
+	idx = palloc_extended(pgph_hdr->capacity * sizeof(int32), MCXT_ALLOC_NO_OOM);
+	if (idx == NULL)
+		return;
+
+	for (i = 0; i < (int32) pgph_hdr->capacity; i++)
+	{
+		if (pgph_slots[i].used)
+			idx[n++] = i;
+	}
+	qsort(idx, n, sizeof(int32), ph_slot_cmp);
+
+	for (i = 1; i <= n; i++)
+	{
+		if (i < n && strcmp(pgph_slots[idx[i]].entry.key.rolename,
+							pgph_slots[idx[start]].entry.key.rolename) == 0)
+			continue;
+
+		/* end of the entries of a role; same number: the oldest password */
+		if (i - start > most ||
+			(i - start == most && pgph_slots[idx[start]].entry.password_date <
+			 pgph_slots[victim].entry.password_date))
+		{
+			most = i - start;
+			victim = idx[start];
+		}
+		start = i;
+	}
+	pfree(idx);
+	if (victim < 0)
+		return;
+
+	entry = &pgph_slots[victim].entry;
+	ereport(LOG,
+			(errmsg("password history is full, removing the oldest password of role \"%s\"",
+					entry->key.rolename),
+			 errhint("You should increase credcheck.history_max_size.")));
+#if PG_VERSION_NUM >= 150000
+	credcheck_xlog_pwd_remove(entry->key.rolename, entry->key.password_hash);
+#endif
+	pgph_tab_remove(&entry->key);
+}
+
+/*
+ * Apply a PH_OP_SAVE operation to the shared history: trim the history of the
+ * role then add the new password.
+ */
+static void
+ph_shared_save(const PhPendingOp *op)
+{
+	pgphEntry **entries = NULL;
+	TimestampTz *dates = NULL;
+	bool	   *remove = NULL;
+	pgphHashKey key;
+	int			nentries = 0;
+	int			n = 0;
+	int			nchanged = 0;
+	int32		_i;
+
+	if (!pgph || !pgph_hash)
+		return;
+
+	LWLockAcquire(pgph->lock, LW_EXCLUSIVE);
+
+	for (_i = 0; _i < (int32) pgph_hdr->capacity; _i++)
+	{
+		if (pgph_slots[_i].used &&
+			strcmp(pgph_slots[_i].entry.key.rolename, op->rolename) == 0)
+			nentries++;
+	}
+
+	/*
+	 * Without memory the old entries are not removed this time, but the new
+	 * password must be added.
+	 */
+	if (nentries > 0)
+	{
+		entries = palloc_extended(nentries * sizeof(pgphEntry *), MCXT_ALLOC_NO_OOM);
+		dates = palloc_extended(nentries * sizeof(TimestampTz), MCXT_ALLOC_NO_OOM);
+		remove = palloc_extended(nentries * sizeof(bool), MCXT_ALLOC_NO_OOM);
+	}
+
+	if (entries != NULL && dates != NULL && remove != NULL)
+	{
+		for (_i = 0; _i < (int32) pgph_hdr->capacity && n < nentries; _i++)
+		{
+			if (pgph_slots[_i].used &&
+				strcmp(pgph_slots[_i].entry.key.rolename, op->rolename) == 0)
+				entries[n++] = &pgph_slots[_i].entry;
+		}
+		qsort(entries, n, sizeof(pgphEntry *), entry_cmp);
+		for (_i = 0; _i < n; _i++)
+			dates[_i] = entries[_i]->password_date;
+		ph_trim_select(dates, n, op->reuse_history, op->reuse_interval,
+					   GetCurrentTimestamp(), remove);
+
+		for (_i = 0; _i < n; _i++)
+		{
+			if (!remove[_i])
+				continue;
+			elog(DEBUG1, "removing entry from the history (%s)",
+				 entries[_i]->key.rolename);
+#if PG_VERSION_NUM >= 150000
+			credcheck_xlog_pwd_remove(entries[_i]->key.rolename,
+									  entries[_i]->key.password_hash);
+#endif
+			pgph_tab_remove(&entries[_i]->key);
+			nchanged++;
+		}
+	}
+	if (entries != NULL)
+		pfree(entries);
+	if (dates != NULL)
+		pfree(dates);
+	if (remove != NULL)
+		pfree(remove);
+
+	/* add the new password, unless it is already there */
+	memset(&key, 0, sizeof(key));
+	strlcpy(key.rolename, op->rolename, NAMEDATALEN);
+	strlcpy(key.password_hash, op->password_hash, PG_SHA256_DIGEST_STRING_LENGTH);
+	if (pgph_tab_find(&key) == NULL && pgph_hdr->freehead == -1)
+		ph_evict_oldest();
+	if (pgph_tab_find(&key) == NULL && pgph_entry_alloc(&key, op->date) != NULL)
+	{
+		elog(DEBUG1, "Add new entry in history hash table: (%s, '%s')",
+			 op->rolename, timestamptz_to_str(op->date));
+#if PG_VERSION_NUM >= 150000
+		credcheck_xlog_pwd_add(op->rolename, op->password_hash, op->date);
+#endif
+		nchanged++;
+	}
+
+	if (nchanged > 0)
+		flush_password_history();
+
+	LWLockRelease(pgph->lock);
+}
+
+/*
+ * Apply the pending operations to the shared history, in order. This is called
+ * once the transaction is committed, where any error is a PANIC: nothing here
+ * can allocate memory without a fallback, or access the catalogs.
+ */
+static void
+ph_apply_pending(void)
+{
+	List	   *ops = ph_pending;
+	ListCell   *lc;
+
+	ph_pending = NIL;
+
+	if (ops == NIL)
+		return;
+
+	foreach(lc, ops)
+	{
+		PhPendingOp *op = (PhPendingOp *) lfirst(lc);
+
+		switch (op->kind)
+		{
+			case PH_OP_SAVE:
+				ph_shared_save(op);
+				break;
+			case PH_OP_RENAME:
+				rename_user_in_history(op->rolename, op->newname);
+				break;
+			case PH_OP_DROP:
+				remove_user_from_history(op->rolename);
+				pgaf_forget_role(op->roleid);
+				break;
+		}
+	}
+
+#if PG_VERSION_NUM >= 150000
+	/* the WAL has been flushed by the commit before these records */
+	XLogFlush(XactLastRecEnd);
+	XactLastRecEnd = 0;
+#endif
+}
+
+/* Queue an operation for the current (sub)transaction. */
+static void
+ph_queue(PhOpKind kind, const char *rolename, const char *newname,
+		 const char *password_hash)
+{
+	MemoryContext oldcxt = MemoryContextSwitchTo(TopTransactionContext);
+	PhPendingOp *op = (PhPendingOp *) palloc0(sizeof(PhPendingOp));
+
+	op->kind = kind;
+	op->nestlevel = GetCurrentTransactionNestLevel();
+	strlcpy(op->rolename, rolename, NAMEDATALEN);
+	if (newname)
+		strlcpy(op->newname, newname, NAMEDATALEN);
+	if (password_hash)
+		strlcpy(op->password_hash, password_hash, PG_SHA256_DIGEST_STRING_LENGTH);
+	op->date = GetCurrentTimestamp();
+	op->reuse_history = password_reuse_history;
+	op->reuse_interval = password_reuse_interval;
+
+	ph_pending = lappend(ph_pending, op);
+
+	MemoryContextSwitchTo(oldcxt);
+}
+
+/*
+ * Queue the history changes of an ALTER ROLE ... RENAME or DROP ROLE that has
+ * been executed. drop_oids are the OID that the dropped roles had, in the same
+ * order as in the statement. They do not depend on the policy: entries left under the old
+ * name would no longer apply to the role.
+ */
+static void
+ph_queue_role_change(Node *parsetree, List *drop_oids)
+{
+	if (IsA(parsetree, RenameStmt))
+	{
+		RenameStmt *stmt = (RenameStmt *) parsetree;
+
+		if (stmt->renameType == OBJECT_ROLE && stmt->newname != NULL)
+			ph_queue(PH_OP_RENAME, stmt->subname, stmt->newname, NULL);
+	}
+	else if (IsA(parsetree, DropRoleStmt))
+	{
+		ListCell   *item;
+		ListCell   *oid;
+
+		forboth(item, ((DropRoleStmt *) parsetree)->roles, oid, drop_oids)
+		{
+			RoleSpec   *rolspec = lfirst(item);
+
+			if (rolspec->rolename != NULL)
+			{
+				ph_queue(PH_OP_DROP, rolspec->rolename, NULL, NULL);
+				((PhPendingOp *) llast(ph_pending))->roleid = lfirst_oid(oid);
+			}
+		}
+	}
+}
+
+/* Does the list of names contain this one? */
+static bool
+ph_name_in_list(List *names, const char *name)
+{
+	ListCell   *lc;
+
+	foreach(lc, names)
+	{
+		if (strcmp((char *) lfirst(lc), name) == 0)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Return a local copy of the history of the roles involved in the pending
+ * operations of the transaction and of 'username', with the pending
+ * operations replayed over it. *nentries receives the array size; entries
+ * with used == false have been removed.
+ */
+static PhLocalEntry *
+ph_effective_history(const char *username, int *nentries)
+{
+	List	   *names = list_make1(pstrdup(username));
+	PhLocalEntry *local;
+	int			n = 0;
+	int			size;
+	ListCell   *lc;
+	int32		_i;
+
+	foreach(lc, ph_pending)
+	{
+		PhPendingOp *op = (PhPendingOp *) lfirst(lc);
+
+		if (!ph_name_in_list(names, op->rolename))
+			names = lappend(names, pstrdup(op->rolename));
+		if (op->kind == PH_OP_RENAME && !ph_name_in_list(names, op->newname))
+			names = lappend(names, pstrdup(op->newname));
+	}
+
+	/* committed entries of these roles, room for the pending saves */
+	size = list_length(ph_pending) + 1;
+	LWLockAcquire(pgph->lock, LW_SHARED);
+	for (_i = 0; _i < (int32) pgph_hdr->capacity; _i++)
+	{
+		if (pgph_slots[_i].used &&
+			ph_name_in_list(names, pgph_slots[_i].entry.key.rolename))
+			size++;
+	}
+	local = (PhLocalEntry *) palloc0(size * sizeof(PhLocalEntry));
+	for (_i = 0; _i < (int32) pgph_hdr->capacity && n < size; _i++)
+	{
+		pgphEntry  *entry = &pgph_slots[_i].entry;
+
+		if (!pgph_slots[_i].used || !ph_name_in_list(names, entry->key.rolename))
+			continue;
+		strlcpy(local[n].rolename, entry->key.rolename, NAMEDATALEN);
+		strlcpy(local[n].password_hash, entry->key.password_hash,
+				PG_SHA256_DIGEST_STRING_LENGTH);
+		local[n].date = entry->password_date;
+		local[n].used = true;
+		n++;
+	}
+	LWLockRelease(pgph->lock);
+
+	/* replay the pending operations */
+	foreach(lc, ph_pending)
+	{
+		PhPendingOp *op = (PhPendingOp *) lfirst(lc);
+
+		switch (op->kind)
+		{
+			case PH_OP_SAVE:
+			{
+				int		   *idx = palloc(Max(n, 1) * sizeof(int));
+				TimestampTz *dates = palloc(Max(n, 1) * sizeof(TimestampTz));
+				bool	   *remove = palloc(Max(n, 1) * sizeof(bool));
+				bool		found = false;
+				int			m = 0;
+				int			i,
+							j;
+
+				for (i = 0; i < n; i++)
+				{
+					if (local[i].used && strcmp(local[i].rolename, op->rolename) == 0)
+						idx[m++] = i;
+				}
+				/* sort the role's entries into increasing date order */
+				for (i = 1; i < m; i++)
+				{
+					int			k = idx[i];
+
+					for (j = i - 1; j >= 0 && local[idx[j]].date > local[k].date; j--)
+						idx[j + 1] = idx[j];
+					idx[j + 1] = k;
+				}
+				for (i = 0; i < m; i++)
+					dates[i] = local[idx[i]].date;
+				ph_trim_select(dates, m, op->reuse_history, op->reuse_interval,
+							   GetCurrentTimestamp(), remove);
+				for (i = 0; i < m; i++)
+				{
+					if (remove[i])
+						local[idx[i]].used = false;
+				}
+				for (i = 0; i < n; i++)
+				{
+					if (local[i].used && strcmp(local[i].rolename, op->rolename) == 0
+						&& strcmp(local[i].password_hash, op->password_hash) == 0)
+						found = true;
+				}
+				if (!found && n < size)
+				{
+					strlcpy(local[n].rolename, op->rolename, NAMEDATALEN);
+					strlcpy(local[n].password_hash, op->password_hash,
+							PG_SHA256_DIGEST_STRING_LENGTH);
+					local[n].date = op->date;
+					local[n].used = true;
+					n++;
+				}
+				pfree(idx);
+				pfree(dates);
+				pfree(remove);
+				break;
+			}
+			case PH_OP_RENAME:
+				for (_i = 0; _i < n; _i++)
+				{
+					if (local[_i].used && strcmp(local[_i].rolename, op->rolename) == 0)
+						strlcpy(local[_i].rolename, op->newname, NAMEDATALEN);
+				}
+				break;
+			case PH_OP_DROP:
+				for (_i = 0; _i < n; _i++)
+				{
+					if (local[_i].used && strcmp(local[_i].rolename, op->rolename) == 0)
+						local[_i].used = false;
+				}
+				break;
+		}
+	}
+
+	list_free_deep(names);
+	*nentries = n;
+	return local;
+}
+
+/*
+ * Hash of a password stored in the history. The salt is the OID of the role:
+ * unlike its name it does not change when the role is renamed, and it is
+ * preserved by pg_upgrade. Up to credcheck 6.0 the salt was the role name, see
+ * ph_legacy_password_hash(). Before PostgreSQL 14 str_to_sha256() does not use
+ * the salt.
+ */
+static char *
+ph_password_hash(const char *password, Oid roleid)
+{
+	char		salt[32];
+
+	snprintf(salt, sizeof(salt), "oid:%u", roleid);
+	return str_to_sha256(password, salt);
+}
+
+/*
+ * Hash of a password salted with the role name, as stored by credcheck up to
+ * 6.0. Such entries can not be converted without the password: they are still
+ * matched until they leave the history, but no longer after the role has been
+ * renamed.
+ */
+static char *
+ph_legacy_password_hash(const char *password, const char *rolename)
+{
+	return str_to_sha256(password, rolename);
+}
+
+/*
+ * Check if the password can be used by the role following the reuse policy,
+ * raise an error if it can not. 'roleid' is the OID of the role, InvalidOid
+ * when it does not exist yet (CREATE ROLE). Return true when the password
+ * must be saved into the history once the statement has succeeded, its hash
+ * is then computed with ph_password_hash().
+ */
+static bool
+check_password_reuse(const char *username, Oid roleid, const char *password)
+{
+	PhLocalEntry *local;
+	char	   *encrypted_password;
+	char	   *legacy_password;
+	bool		found = false;
+	int			n;
+	int			i;
 
 	Assert(username != NULL);
 
@@ -1869,79 +2619,129 @@ check_password_reuse(const char *username, const char *password)
 	if (!pgph || !pgph_hash)
 		return false;
 
-	/* Encrypt the password to the requested format. */
-	encrypted_password = str_to_sha256(password, username);
+	/*
+	 * Hash the password with the role OID, and with the role name to match
+	 * the entries stored by previous versions. A role that does not exist yet
+	 * can only have entries left by a previous role of the same name.
+	 */
+	encrypted_password = OidIsValid(roleid) ?
+		ph_password_hash(password, roleid) : NULL;
+	legacy_password = ph_legacy_password_hash(password, username);
 
-	elog(DEBUG1, "Looking for registered password = '%s' for username = '%s'", encrypted_password, username);
+	elog(DEBUG1, "Looking for a registered password for username = '%s'", username);
 
-	/* Lookup the hash table entry with shared lock. */
-	LWLockAcquire(pgph->lock, LW_SHARED);
-
-	for (_i = 0; _i < (int32) pgph_hdr->capacity; _i++)
+	local = ph_effective_history(username, &n);
+	for (i = 0; i < n && !found; i++)
 	{
-		if (!pgph_slots[_i].used)
+		if (!local[i].used || strcmp(local[i].rolename, username) != 0)
 			continue;
-		entry = &pgph_slots[_i].entry;
-		if (strcmp(entry->key.rolename, username) == 0)
+		if (strcmp(local[i].password_hash, legacy_password) != 0
+			&& (encrypted_password == NULL
+				|| strcmp(local[i].password_hash, encrypted_password) != 0))
+			continue;
+
+		found = true;
+
+		/* an entry older than the reuse interval does not count */
+		if (password_reuse_interval > 0)
 		{
-			/* if the password is found in the history remove it if the interval is passed */
-			if (strcmp(encrypted_password, entry->key.password_hash) == 0)
+			float8		age;
+
+			age = ((float8) (GetCurrentTimestamp() - local[i].date)) / 1000000.0;
+			age /= 86400;
+			if (password_reuse_interval < (int) age)
 			{
-				elog(DEBUG1, "password found in history, username = '%s',"
-					     " password: '%s', saved at date: '%s'", username, 
-									     entry->key.password_hash,
-									     timestamptz_to_str(entry->password_date));
-
-				/* mark that the password hash was found in the history */
-				found = true;
-
-				/* Check the password age against the reuse interval */
-				if (password_reuse_interval > 0)
-				{
-					TimestampTz	dt_now = GetCurrentTimestamp();
-					float8	  result;
-					result = ((float8) (dt_now - entry->password_date)) / 1000000.0; /* in seconds */
-					result /= 86400; /* in days */
-					elog(DEBUG1, "password_reuse_interval: %d, entry age: %d",
-												password_reuse_interval,
-												(int) result);
-
-					/*
-					 * if the delay have expired skip the entry, it will be
-					 * removed later in remove_password_from_history()
-					 */
-					if (password_reuse_interval < (int) result)
-					{
-						elog(DEBUG1, "this history entry has expired");
-						found = false;
-						count_in_history--;
-					}
-				}
+				elog(DEBUG1, "this history entry has expired");
+				found = false;
 			}
-
-			/*
-			 * Even if the password was found we continue to count the number of
-			 * password stored in the history for this user. This count is used
-			 * to remove the oldest password that exceed the password_reuse_history
-			 */
-			count_in_history++;
 		}
 	}
-
-	LWLockRelease(pgph->lock);
-
-	pfree(encrypted_password);
+	pfree(local);
 
 	if (found)
 		ereport(ERROR,
 			(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
 				errmsg(gettext_noop("Cannot use this credential following the password reuse policy"))));
 
-	/* Password not found, remove passwords exceeding the history size */
-	remove_password_from_history(username, password, count_in_history);
+	if (encrypted_password)
+		pfree(encrypted_password);
+	pfree(legacy_password);
 
-	/* The password was not found, add the password to the history */
 	return true;
+}
+
+/* Apply or discard the pending history operations at transaction end. */
+static void
+ph_xact_callback(XactEvent event, void *arg)
+{
+	switch (event)
+	{
+		case XACT_EVENT_PRE_COMMIT:
+		case XACT_EVENT_PARALLEL_PRE_COMMIT:
+			break;
+		case XACT_EVENT_COMMIT:
+
+			/*
+			 * The commit can still fail after XACT_EVENT_PRE_COMMIT, on a
+			 * serialization failure for example, so wait until it is done
+			 * (issue #116). The lock on the role is still held here. The
+			 * transaction can no longer be aborted: ph_apply_pending() must
+			 * not raise an error.
+			 */
+			ph_apply_pending();
+			break;
+		case XACT_EVENT_PRE_PREPARE:
+			if (ph_pending != NIL)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("cannot PREPARE a transaction that has changed the credcheck password history")));
+			break;
+		default:
+			/* abort or prepare done: the list memory is gone */
+			ph_pending = NIL;
+			break;
+	}
+}
+
+/* Discard or hand over the operations of a subtransaction at its end. */
+static void
+ph_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+					SubTransactionId parentSubid, void *arg)
+{
+	int			level = GetCurrentTransactionNestLevel();
+	List	   *kept = NIL;
+	ListCell   *lc;
+	MemoryContext oldcxt;
+
+	if (ph_pending == NIL)
+		return;
+
+	if (event == SUBXACT_EVENT_COMMIT_SUB)
+	{
+		foreach(lc, ph_pending)
+		{
+			PhPendingOp *op = (PhPendingOp *) lfirst(lc);
+
+			if (op->nestlevel >= level)
+				op->nestlevel = level - 1;
+		}
+	}
+	else if (event == SUBXACT_EVENT_ABORT_SUB)
+	{
+		oldcxt = MemoryContextSwitchTo(TopTransactionContext);
+		foreach(lc, ph_pending)
+		{
+			PhPendingOp *op = (PhPendingOp *) lfirst(lc);
+
+			if (op->nestlevel < level)
+				kept = lappend(kept, op);
+			else
+				pfree(op);
+		}
+		list_free(ph_pending);
+		ph_pending = kept;
+		MemoryContextSwitchTo(oldcxt);
+	}
 }
 
 /* Return the number of days between current timestamp and the date given as parameter */
@@ -1980,14 +2780,6 @@ check_password(const char *username, const char *password,
 			   PasswordType password_type, Datum validuntil_time,
 			   bool validuntil_null)
 {
-	/*
-	 * no check at all if the user is superuser
-	 * and superuser_nocheck is enabled, the hook is called by
-	 * CreateRole()/AlterRole() under cc_ProcessUtility(), so its bypass
-	 * doesn't apply here
-	 */
-	if (superuser() && superuser_nocheck)
-		return;
 
 	switch (password_type)
 	{
@@ -1996,8 +2788,14 @@ check_password(const char *username, const char *password,
 #ifdef USE_CRACKLIB
 			const char *reason;
 #endif
-			/* don't do any password check if the role is whitelisted */
-			if (is_in_whitelist((char *)username, username_whitelist))
+			/*
+			 * Don't do any password check if the role is whitelisted or if the
+			 * statement is exempted by credcheck.superuser_nocheck. Do not call
+			 * superuser() here: a role that changes its own password can be
+			 * temporarily elevated by cc_ProcessUtility().
+			 */
+			if (nocheck_running ||
+				is_in_whitelist((char *)username, username_whitelist))
 				break;
 
 			username_check(username, password);
@@ -2016,12 +2814,18 @@ check_password(const char *username, const char *password,
 			break;
 		}
 		default:
-			if (!encrypted_password_allowed)
+			/* pg_upgrade restores verifiers already accepted by the old cluster */
+			if (!encrypted_password_allowed && !IsBinaryUpgrade)
 				ereport(ERROR,
 					(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
 						errmsg(gettext_noop("password type is not a plain text"))));
 			break;
 	}
+
+	/* Continue with the checks of the other modules, passwordcheck for example */
+	if (prev_check_password_hook)
+		prev_check_password_hook(username, password, password_type,
+								 validuntil_time, validuntil_null);
 }
 
 /*
@@ -2082,8 +2886,6 @@ static void
 lastlog_mmap_attach(void)
 {
 	Size	filesize;
-
-	ll_record_stride = MAXALIGN(LASTLOG_BASE_SIZE + (Size) lastlog_query_size);
 
 	filesize = MAXALIGN(sizeof(LastlogFileHeader))
 		+ (Size) lastlog_max * ll_record_stride;
@@ -2152,6 +2954,146 @@ lastlog_init_header(void)
 	ll_hdr->nused = 0;
 	ll_hdr->seqno = 0;
 	ll_hdr->clean_shutdown = false;
+}
+
+/*
+ * Check the content of an existing file, for the same reasons as
+ * pgph_tab_rebuild(): the position of the next record is found again from the
+ * sequence numbers and all the strings are terminated.
+ */
+static void
+lastlog_check_ring(void)
+{
+	uint32		i;
+	uint32		last = 0;
+	uint64		seqno = 0;
+
+	for (i = 0; i < ll_hdr->capacity; i++)
+	{
+		LastlogEntry *e = ll_slot(i);
+
+		if (e->seqno == 0)
+			continue;
+		e->username[NAMEDATALEN - 1] = '\0';
+		e->remote_host[LASTLOG_HOST_LEN - 1] = '\0';
+		((char *) e)[ll_record_stride - 1] = '\0';
+		if (e->seqno > seqno)
+		{
+			seqno = e->seqno;
+			last = i;
+		}
+	}
+
+	ll_hdr->seqno = seqno;
+	ll_hdr->head = (seqno == 0) ? 0 : (last + 1) % ll_hdr->capacity;
+	/* the empty records are ignored by the readers */
+	ll_hdr->nused = (seqno == 0) ? 0 : ll_hdr->capacity;
+}
+
+/*
+ * The layout of the file depends on credcheck.lastlog_max and
+ * credcheck.lastlog_query_size. When one of them has changed read the whole
+ * file in a malloc'd buffer, before it is mapped and resized, so that
+ * lastlog_restore() can copy its records in the new layout. Returns NULL when
+ * there is nothing to convert.
+ */
+static char *
+lastlog_slurp_resized(void)
+{
+	FILE	   *f;
+	LastlogFileHeader hdr;
+	Size		size;
+	char	   *buf;
+
+	f = AllocateFile(LASTLOG_DUMP_FILE, PG_BINARY_R);
+	if (f == NULL)
+		return NULL;
+
+	if (fread(&hdr, sizeof(hdr), 1, f) != 1
+		|| hdr.magic != LASTLOG_FILE_HEADER || hdr.version != LASTLOG_VERSION
+		|| (hdr.record_stride == ll_record_stride
+			&& hdr.capacity == (uint32) lastlog_max)
+		|| hdr.capacity == 0 || hdr.capacity > INT_MAX / 4096
+		|| hdr.record_stride <= LASTLOG_BASE_SIZE
+		|| hdr.record_stride > MAXALIGN(LASTLOG_BASE_SIZE + 1024 * 1024))
+	{
+		FreeFile(f);
+		return NULL;
+	}
+
+	size = MAXALIGN(sizeof(LastlogFileHeader)) +
+		(Size) hdr.capacity * hdr.record_stride;
+	buf = malloc(size);
+	if (buf == NULL)
+		ereport(LOG,
+				(errcode(ERRCODE_OUT_OF_MEMORY),
+				 errmsg("credcheck: out of memory resizing the lastlog, the history is lost")));
+	else if (fseeko(f, 0, SEEK_SET) != 0 || fread(buf, 1, size, f) != size)
+	{
+		ereport(LOG,
+				(errmsg("credcheck: could not read the lastlog file, the history is lost")));
+		free(buf);
+		buf = NULL;
+	}
+	FreeFile(f);
+
+	return buf;
+}
+
+/*
+ * Copy the records returned by lastlog_slurp_resized() in the new file, that
+ * has just been initialized, from the oldest to the most recent. When the new
+ * file is smaller the oldest are overwritten.
+ */
+static void
+lastlog_restore(const char *old)
+{
+	const LastlogFileHeader *hdr = (const LastlogFileHeader *) old;
+	const char *records = old + MAXALIGN(sizeof(LastlogFileHeader));
+	uint32		first = 0;
+	uint64		min_seqno = 0;
+	uint32		i;
+	Size		query_len = Min(hdr->record_stride, ll_record_stride) - LASTLOG_BASE_SIZE;
+
+	/* the oldest record, do not rely on the position found in the header */
+	for (i = 0; i < hdr->capacity; i++)
+	{
+		const LastlogEntry *e = (const LastlogEntry *)
+			(records + (Size) i * hdr->record_stride);
+
+		if (e->seqno != 0 && (min_seqno == 0 || e->seqno < min_seqno))
+		{
+			min_seqno = e->seqno;
+			first = i;
+		}
+	}
+
+	for (i = 0; i < hdr->capacity; i++)
+	{
+		const LastlogEntry *e = (const LastlogEntry *)
+			(records + (Size) ((first + i) % hdr->capacity) * hdr->record_stride);
+		LastlogEntry *new;
+
+		if (e->seqno == 0 || !e->complete)
+			continue;
+
+		new = ll_slot(ll_hdr->head);
+		memset(new, 0, ll_record_stride);
+		memcpy(new, e, LASTLOG_BASE_SIZE + query_len);
+		new->username[NAMEDATALEN - 1] = '\0';
+		new->remote_host[LASTLOG_HOST_LEN - 1] = '\0';
+		((char *) new)[ll_record_stride - 1] = '\0';
+		if (query_len > 0)
+			new->last_query[query_len - 1] = '\0';
+		new->seqno = ++ll_hdr->seqno;
+
+		ll_hdr->head = (ll_hdr->head + 1) % ll_hdr->capacity;
+		if (ll_hdr->nused < ll_hdr->capacity)
+			ll_hdr->nused++;
+	}
+	ereport(LOG,
+			(errmsg("credcheck: lastlog resized from %u to %u records, %u in use",
+					hdr->capacity, ll_hdr->capacity, ll_hdr->nused)));
 }
 
 /*
@@ -2279,34 +3221,59 @@ lastlog_finalize_session(int code, Datum arg)
 	ll_my_slot = -1;
 }
 
-/* Copy the current query text into this backend's live slot (ExecutorStart). */
+/*
+ * Copy the statement being executed into this backend's live slot. Called for
+ * the statements sent by the client only, from ExecutorStart for planned
+ * statements and from ProcessUtility for utility statements (issue #87).
+ * 'location' and 'len' delimit the statement in a query string holding several
+ * of them (-1 / 0 when unknown, as in PlannedStmt). The stored copy is cut at
+ * a character boundary and its passwords are masked, as in the server log.
+ */
 static void
-lastlog_track_last_query(const char *query_string)
+lastlog_track_last_query(const char *query_string, int location, int len)
 {
 	LastlogActive  *a;
+	const char *start;
+	char	   *copy;
+	int			cliplen;
 
 	if (!lastlog_enabled || !lastlog_track_query || lastlog == NULL
-		|| ll_my_slot < 0 || query_string == NULL)
+		|| ll_my_slot < 0 || query_string == NULL || lastlog_query_size <= 1)
 		return;
 
 	a = &lastlog->active[ll_my_slot];
 	if (a->last_query == NULL)
 		return;
 
+	/* Extract the current statement of a multi-statement string. */
+	start = query_string;
+	if (location > 0 && location <= (int) strlen(query_string))
+		start = query_string + location;
+	else
+		location = 0;
+	if (len <= 0 || len > (int) strlen(start))
+		len = (int) strlen(start);
+
+	/* skip leading white space, as for the logged statement */
+	while (len > 0 && isspace((unsigned char) *start))
+	{
+		start++;
+		len--;
+	}
+
+	/* keep what fits in the slot without splitting a multibyte character */
+	cliplen = pg_mbcliplen(start, len, lastlog_query_size - 1);
+	copy = pnstrdup(start, cliplen);
+
+	/* Never keep a password in clear text in pg_lastlog. */
+	mask_passwords(copy);
+
 	LWLockAcquire(lastlog->lock, LW_EXCLUSIVE);
 	if (a->in_use)
-	{
-		strlcpy(a->last_query, query_string, lastlog_query_size);
-
-		/*
-		 * Members of pg_read_all_stats can see the history, which is kept on
-		 * disk, so mask the passwords whatever credcheck.no_password_logging
-		 * is
-		 */
-		if (query_has_password(a->last_query))
-			mask_passwords(a->last_query);
-	}
+		strlcpy(a->last_query, copy, lastlog_query_size);
 	LWLockRelease(lastlog->lock);
+
+	pfree(copy);
 }
 
 /* Flush the mmap region to disk. */
@@ -2330,11 +3297,17 @@ lastlog_shmem_startup(void)
 	bool	found;
 	Size	qoff;
 	char   *query_area;
+	char   *old = NULL;
 	int		i;
 
 	if (!lastlog_enabled)
 		return;
 
+	/* restart within the postmaster: release the previous mapping */
+#ifndef WIN32
+	if (ll_mmap_base != NULL && ll_mmap_size > 0)
+		(void) munmap(ll_mmap_base, ll_mmap_size);
+#endif
 	lastlog = NULL;
 	ll_mmap_base = NULL;
 	ll_hdr = NULL;
@@ -2368,6 +3341,10 @@ lastlog_shmem_startup(void)
 		lastlog->active[i].last_query = (lastlog_query_size > 0) ?
 			query_area + (Size) i * lastlog_query_size : NULL;
 
+	ll_record_stride = MAXALIGN(LASTLOG_BASE_SIZE + (Size) lastlog_query_size);
+	if (!found)
+		old = lastlog_slurp_resized();
+
 	/* attach the memory-mapped history file (process-local) */
 	lastlog_mmap_attach();
 
@@ -2385,11 +3362,18 @@ lastlog_shmem_startup(void)
 		{
 			lastlog_init_header();
 			prev_unclean = false;
+			if (old != NULL)
+			{
+				lastlog_restore(old);
+				prev_unclean = !((LastlogFileHeader *) old)->clean_shutdown;
+				free(old);
+			}
 		}
 		else
 		{
 			/* previous run crashed if it never set clean_shutdown */
 			prev_unclean = !ll_hdr->clean_shutdown;
+			lastlog_check_ring();
 		}
 
 		if (prev_unclean)
@@ -2405,6 +3389,18 @@ lastlog_shmem_startup(void)
 	LWLockRelease(AddinShmemInitLock);
 }
 
+static volatile sig_atomic_t ll_got_sighup = false;
+
+static void
+ll_sighup_handler(SIGNAL_ARGS)
+{
+	int			save_errno = errno;
+
+	ll_got_sighup = true;
+	SetLatch(MyLatch);
+	errno = save_errno;
+}
+
 /*
  * Background worker: periodic msync and, on SIGTERM, the clean-shutdown
  * marker + a final synchronous flush.  This is the reliable place to catch
@@ -2414,11 +3410,8 @@ void
 lastlog_bgworker_main(Datum main_arg)
 {
 	pqsignal(SIGTERM, die);
-#if PG_VERSION_NUM >= 190000
-	pqsignal(SIGHUP, PG_SIG_IGN);
-#else
-	pqsignal(SIGHUP, SIG_IGN);
-#endif
+	/* credcheck.lastlog_flush_interval can be changed by a reload */
+	pqsignal(SIGHUP, ll_sighup_handler);
 	BackgroundWorkerUnblockSignals();
 
 	/* write the clean-shutdown marker when we are asked to stop */
@@ -2431,6 +3424,12 @@ lastlog_bgworker_main(Datum main_arg)
 		long	timeout_ms;
 
 		CHECK_FOR_INTERRUPTS();
+
+		if (ll_got_sighup)
+		{
+			ll_got_sighup = false;
+			ProcessConfigFile(PGC_SIGHUP);
+		}
 
 		if (lastlog_flush_interval > 0)
 		{
@@ -2482,6 +3481,29 @@ lastlog_bgworker_shutdown(int code, Datum arg)
 #define PG_LASTLOG_COLS		10
 
 /*
+ * Text of a lastlog record. The sessions of all databases are recorded, their
+ * queries are in the encoding of the database they were connected to: replace
+ * the characters that are not valid in the current database, or a single query
+ * makes the view unusable.
+ */
+static Datum
+ll_text_datum(const char *str)
+{
+	char	   *copy;
+
+	if (pg_verifymbstr(str, strlen(str), true))
+		return CStringGetTextDatum(str);
+
+	copy = pstrdup(str);
+	for (char *p = copy; *p; p++)
+	{
+		if (IS_HIGHBIT_SET(*p))
+			*p = '?';
+	}
+	return CStringGetTextDatum(copy);
+}
+
+/*
  * SQL-callable SRF returning the merged view of live sessions (from active[])
  * and the history ring (from the mmap file), newest first.
  */
@@ -2494,7 +3516,14 @@ credcheck_lastlog(PG_FUNCTION_ARGS)
 	Tuplestorestate *tupstore;
 	MemoryContext	per_query_ctx;
 	MemoryContext	oldcontext;
+	MemoryContext	row_ctx;
 	int				i;
+	/*
+	* The last query of a session can contain any data the application sent,
+	* not only passwords. Like pg_password_history.password_hash, show it only
+	* to the superusers; the members of pg_read_all_stats get a NULL.
+	*/
+	bool show_query = superuser();
 
 	if (!lastlog_enabled || lastlog == NULL || ll_hdr == NULL)
 		ereport(ERROR,
@@ -2517,6 +3546,11 @@ credcheck_lastlog(PG_FUNCTION_ARGS)
 	rsinfo->setDesc = tupdesc;
 	MemoryContextSwitchTo(oldcontext);
 
+	/* the memory used by each row is released once it is stored */
+	row_ctx = AllocSetContextCreate(CurrentMemoryContext, "credcheck lastlog row",
+									ALLOCSET_DEFAULT_SIZES);
+	oldcontext = MemoryContextSwitchTo(row_ctx);
+
 	LWLockAcquire(lastlog->lock, LW_SHARED);
 
 	/* live sessions first (still logged in) */
@@ -2533,7 +3567,7 @@ credcheck_lastlog(PG_FUNCTION_ARGS)
 		MemSet(nulls, 0, sizeof(nulls));
 
 		values[0] = CStringGetTextDatum("user");
-		values[1] = CStringGetTextDatum(a->username);
+		values[1] = ll_text_datum(a->username);
 		values[2] = Int32GetDatum(a->pid);
 		values[3] = CStringGetTextDatum(a->remote_host);
 		values[4] = Int32GetDatum(a->remote_port);
@@ -2543,12 +3577,13 @@ credcheck_lastlog(PG_FUNCTION_ARGS)
 						TimestampTzGetDatum(GetCurrentTimestamp()),
 						TimestampTzGetDatum(a->login_time));
 		values[8] = CStringGetTextDatum("still connected");
-		if (lastlog_track_query && a->last_query && a->last_query[0] != '\0')
-			values[9] = CStringGetTextDatum(a->last_query);
+		if (show_query && lastlog_track_query && a->last_query && a->last_query[0] != '\0')
+			values[9] = ll_text_datum(a->last_query);
 		else
 			nulls[9] = true;
 
 		tuplestore_putvalues(tupstore, tupdesc, values, nulls);
+		MemoryContextReset(row_ctx);
 	}
 
 	/* then the history ring, newest first */
@@ -2580,7 +3615,7 @@ credcheck_lastlog(PG_FUNCTION_ARGS)
 				values[0] = CStringGetTextDatum(tname);
 
 				if (e->type == LL_USER)
-					values[1] = CStringGetTextDatum(e->username);
+					values[1] = ll_text_datum(e->username);
 				else
 					nulls[1] = true;
 
@@ -2618,13 +3653,14 @@ credcheck_lastlog(PG_FUNCTION_ARGS)
 				values[8] = CStringGetTextDatum(
 					e->type == LL_USER ? "disconnected" : tname);
 
-				if (e->type == LL_USER && lastlog_track_query
+				if (show_query && e->type == LL_USER && lastlog_track_query
 					&& lastlog_query_size > 0 && e->last_query[0] != '\0')
-					values[9] = CStringGetTextDatum(e->last_query);
+					values[9] = ll_text_datum(e->last_query);
 				else
 					nulls[9] = true;
 
 				tuplestore_putvalues(tupstore, tupdesc, values, nulls);
+				MemoryContextReset(row_ctx);
 			}
 
 			idx = (idx + ll_hdr->capacity - 1) % ll_hdr->capacity;
@@ -2632,6 +3668,9 @@ credcheck_lastlog(PG_FUNCTION_ARGS)
 	}
 
 	LWLockRelease(lastlog->lock);
+
+	MemoryContextSwitchTo(oldcontext);
+	MemoryContextDelete(row_ctx);
 
 	return (Datum) 0;
 }
@@ -2756,6 +3795,33 @@ _PG_init(void)
 				gettext_noop("comma separated list of username to exclude from max authentication failure check"), NULL,
 				&max_auth_whitelist, "", PGC_SUSET, 0, check_whitelist, NULL, NULL);
 
+	DefineCustomStringVariable(
+				"credcheck.whitelist_password_valid",
+				gettext_noop("comma separated list of username to exclude from the"
+				" VALID UNTIL policy (password_valid_until, password_valid_min and"
+				" password_valid_max), other password checks still apply"), NULL,
+				&password_valid_whitelist, "", PGC_SUSET, 0, check_whitelist, NULL, NULL);
+
+	DefineCustomStringVariable(
+				"credcheck.login_denied_hours",
+				gettext_noop("comma separated list of HH:MM-HH:MM time ranges"
+				" during which logins are refused"), NULL,
+				&login_denied_hours, "", PGC_SIGHUP, 0,
+				check_login_denied_hours, assign_login_denied_hours, NULL);
+
+	DefineCustomStringVariable(
+				"credcheck.login_denied_days",
+				gettext_noop("comma separated list of week days (mon..sun, ranges"
+				" like mon-fri allowed) during which logins are refused"), NULL,
+				&login_denied_days, "", PGC_SIGHUP, 0,
+				check_login_denied_days, assign_login_denied_days, NULL);
+
+	DefineCustomStringVariable(
+				"credcheck.whitelist_login_time",
+				gettext_noop("comma separated list of username to exclude from"
+				" the login time restrictions"), NULL,
+				&login_time_whitelist, "", PGC_SIGHUP, 0, check_whitelist, NULL, NULL);
+
 #ifdef GP_VERSION_NUM
 	/*
 	 * Password policy, history and authentication failures are handled on the
@@ -2815,6 +3881,15 @@ _PG_init(void)
 	/* Install hooks */
 	prev_ProcessUtility = ProcessUtility_hook;
 	ProcessUtility_hook = cc_ProcessUtility;
+
+#if PG_VERSION_NUM >= 120000
+	/* apply or discard the password history changes at transaction end */
+	RegisterXactCallback(ph_xact_callback, NULL);
+	RegisterSubXactCallback(ph_subxact_callback, NULL);
+#endif
+	/* lift a forced password change when the change is committed */
+	RegisterXactCallback(fc_xact_callback, NULL);
+	RegisterSubXactCallback(fc_subxact_callback, NULL);
 	prev_check_password_hook = check_password_hook;
 	check_password_hook = check_password;
 #if PG_VERSION_NUM >= 150000
@@ -2832,6 +3907,9 @@ _PG_init(void)
 
 	prev_ExecutorStart = ExecutorStart_hook;
 	ExecutorStart_hook = cc_ExecutorStart;
+
+	prev_object_access_hook = object_access_hook;
+	object_access_hook = cc_object_access;
 }
 
 void
@@ -2841,11 +3919,16 @@ _PG_fini(void)
 	check_password_hook = prev_check_password_hook;
 	ProcessUtility_hook = prev_ProcessUtility;
 	emit_log_hook = prev_log_hook;
+#if PG_VERSION_NUM >= 120000
+	UnregisterXactCallback(ph_xact_callback, NULL);
+	UnregisterSubXactCallback(ph_subxact_callback, NULL);
+#endif
 #if PG_VERSION_NUM >= 150000
 	shmem_request_hook = prev_shmem_request_hook;
 #endif
 	shmem_startup_hook = prev_shmem_startup_hook;
 	ClientAuthentication_hook = prev_ClientAuthentication;
+	object_access_hook = prev_object_access_hook;
 }
 
 /*
@@ -2905,6 +3988,82 @@ is_force_change_allowed_stmt(Node *parsetree)
 	}
 }
 
+/*
+ * Execute the utility statement. ll_utility_depth tells cc_ExecutorStart()
+ * that a plan comes from a utility statement (EXPLAIN ANALYZE, CREATE TABLE
+ * AS, ...) already recorded in lastlog, so that it does not overwrite it.
+ */
+static void
+cc_run_utility(PEL_PROCESSUTILITY_PROTO)
+{
+	ll_utility_depth++;
+	PG_TRY();
+	{
+		if (prev_ProcessUtility)
+			prev_ProcessUtility(PEL_PROCESSUTILITY_ARGS);
+		else
+			standard_ProcessUtility(PEL_PROCESSUTILITY_ARGS);
+	}
+	PG_CATCH();
+	{
+		ll_utility_depth--;
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	ll_utility_depth--;
+}
+
+/* Return true if the ALTER ROLE statement sets or removes the password. */
+static bool
+alter_role_has_password(AlterRoleStmt *stmt)
+{
+	ListCell   *option;
+
+	foreach(option, stmt->options)
+	{
+		DefElem    *defel = (DefElem *) lfirst(option);
+
+		if (strcmp(defel->defname, "password") == 0)
+			return true;
+	}
+	return false;
+}
+
+/* Return true if 'password' is the password currently stored for the role. */
+static bool
+is_current_password(const char *rolename, const char *password)
+{
+	HeapTuple	tuple;
+	Datum		datum;
+	bool		isnull;
+	bool		same = false;
+
+	tuple = SearchSysCache1(AUTHNAME, CStringGetDatum(rolename));
+	if (!HeapTupleIsValid(tuple))
+		return false;
+
+	datum = SysCacheGetAttr(AUTHNAME, tuple, Anum_pg_authid_rolpassword, &isnull);
+	if (!isnull)
+	{
+		char	   *shadow = TextDatumGetCString(datum);
+#if PG_VERSION_NUM >= 150000
+		const char *logdetail = NULL;
+#else
+		char	   *logdetail = NULL;
+#endif
+
+		if (get_password_type(password) != PASSWORD_TYPE_PLAINTEXT)
+			same = (strcmp(shadow, password) == 0);
+		else
+			same = (plain_crypt_verify(rolename, shadow, password,
+									   &logdetail) == STATUS_OK);
+		pfree(shadow);
+	}
+	ReleaseSysCache(tuple);
+
+	return same;
+}
+
 static void
 cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 {
@@ -2914,17 +4073,108 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 	Oid     save_userid;
 	int     save_sec_context;
 
+	/*
+	 * Changes to the password history are only queued once the statement has
+	 * succeeded, otherwise a statement rejected by PostgreSQL (permission
+	 * denied, role already exists, ...) could still alter them (issue #93).
+	 * They are applied when the transaction commits.
+	 */
+	char	   *hist_save_user = NULL;
+	char	   *hist_save_password = NULL;
+	Oid			hist_save_target = InvalidOid;	/* unknown for CREATE ROLE */
+	Node	   *role_change = NULL;	/* RENAME or DROP ROLE statement */
+	List	   *drop_oids = NIL;	/* OID of the roles to drop */
+	/* a password change is never forced in a background worker */
+	bool		force_change = force_change_password && MyProcPort != NULL;
+	/* Same for lifting a forced password change (issue #90). */
+	Oid			force_reset_roleid = InvalidOid;
+
 	elog(DEBUG1, "Start cc_ProcessUtility()");
 
-	/* If real user connection and top level (not SPI re-enter, etc) */
-	if (MyProcPort != NULL && NOT_IN_PARALLEL_WORKER && !IS_ENTRY_DB_QE() &&
+	/*
+	 * The statement is parsed at this point, its text can be masked in place
+	 * so that the modules keeping it, pg_stat_statements for example, do not
+	 * get the password. The log hook cannot do it, see fix_log().
+	 */
+	if (no_password_logging && context == PROCESS_UTILITY_TOPLEVEL &&
+		query_has_password(queryString))
+		mask_passwords((char *) queryString);
+
+	/*
+	 * The text of a statement executed by a function or a DO block can be a
+	 * constant or be reused: give a masked copy to the next modules. Not for
+	 * the scripts of extensions, that are given as a whole for each statement.
+	 */
+	if (no_password_logging && context != PROCESS_UTILITY_TOPLEVEL &&
+		!creating_extension && query_has_password(queryString))
+	{
+		char	   *masked = pstrdup(queryString);
+
+		mask_passwords(masked);
+		queryString = masked;
+	}
+
+	/*
+	 * Remember the last executed statement for the lastlog view: utility
+	 * statements do not go through ExecutorStart (issue #87).
+	 */
+	if (context == PROCESS_UTILITY_TOPLEVEL)
+		lastlog_track_last_query(queryString, pstmt->stmt_location,
+								 pstmt->stmt_len);
+
+	/*
+	 * In an aborted transaction block the only statements that get here are
+	 * the ones ending the transaction or rolling back to a savepoint. There
+	 * is nothing to check for them and the catalogs must not be accessed.
+	 */
+	if (IsAbortedTransactionBlockState())
+	{
+		cc_run_utility(PEL_PROCESSUTILITY_ARGS);
+		return;
+	}
+
+	/* If real user session and top level (not SPI re-enter, etc) */
+	if (IN_USER_SESSION && !IS_ENTRY_DB_QE() &&
 			(context == PROCESS_UTILITY_TOPLEVEL || context == PROCESS_UTILITY_QUERY)
 	   )
 	{
 #if PG_VERSION_NUM >= 100000
 		Node *parsetree = pstmt->utilityStmt;
 #endif
+		char	   *login_user;
 
+		/*
+		 * The checks below modify CREATE ROLE and ALTER ROLE statements: a
+		 * VALID UNTIL option can be added and the role specification
+		 * rewritten. The statement can belong to a cached plan, as in a
+		 * PL/pgSQL function or a prepared statement, and must not be changed
+		 * with data that only lives for this execution. Work on a copy.
+		 */
+		if (IsA(parsetree, CreateRoleStmt) || IsA(parsetree, AlterRoleStmt))
+		{
+			pstmt = copyObject(pstmt);
+			parsetree = pstmt->utilityStmt;
+		}
+
+		/*
+		 * Look at the statement before it is executed: after a ROLLBACK, for
+		 * example, its memory can be released.
+		 */
+		if (IsA(parsetree, RenameStmt) || IsA(parsetree, DropRoleStmt))
+			role_change = parsetree;
+		if (IsA(parsetree, DropRoleStmt))
+		{
+			ListCell   *item;
+
+			foreach(item, ((DropRoleStmt *) parsetree)->roles)
+			{
+				RoleSpec   *rolspec = lfirst(item);
+
+				drop_oids = lappend_oid(drop_oids, rolspec->rolename ?
+										get_role_oid(rolspec->rolename, true) :
+										InvalidOid);
+			}
+		}
 
 		/*
 		 * no check at all if the user is superuser
@@ -2932,20 +4182,40 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 		 */
 		if (superuser() && superuser_nocheck)
 		{
-			if (prev_ProcessUtility)
-				prev_ProcessUtility(PEL_PROCESSUTILITY_ARGS);
-			else
-				standard_ProcessUtility(PEL_PROCESSUTILITY_ARGS);
+			bool		save_nocheck = nocheck_running;
+
+			nocheck_running = (IsA(parsetree, CreateRoleStmt) ||
+							   IsA(parsetree, AlterRoleStmt));
+			PG_TRY();
+			{
+				cc_run_utility(PEL_PROCESSUTILITY_ARGS);
+			}
+			PG_CATCH();
+			{
+				nocheck_running = save_nocheck;
+				PG_RE_THROW();
+			}
+			PG_END_TRY();
+			nocheck_running = save_nocheck;
+
+#if PG_VERSION_NUM >= 120000
+			/* the password history must follow the role in all cases */
+			if (role_change != NULL)
+				ph_queue_role_change(role_change, drop_oids);
+#endif
 			return;
 		}
 
-		if (!is_in_whitelist(MyProcPort->user_name, username_whitelist))
+		login_user = (MyProcPort != NULL) ? MyProcPort->user_name :
+			GetUserNameFromId(GetSessionUserId(), true);
+		if (login_user == NULL || !is_in_whitelist(login_user, username_whitelist))
 		{
 			/*
 			 * When disallow_change_password is enable we return
 			 * an error to any usertrying to change his password.
 			 */
-			if (nodeTag(parsetree) == T_AlterRoleStmt && disallow_change_password)
+			if (nodeTag(parsetree) == T_AlterRoleStmt && disallow_change_password
+				&& alter_role_has_password((AlterRoleStmt *) parsetree))
 				ereport(ERROR,
 						(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
 							errmsg(gettext_noop("you are not allowed to change password."))));
@@ -2959,11 +4229,29 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 			 * covered by the T_VariableShowStmt case. \password itself is
 			 * rejected anyway because it sends an encrypted password.
 			 */
-			if (nodeTag(parsetree) != T_AlterRoleStmt && force_change_password
+			if (nodeTag(parsetree) != T_AlterRoleStmt && force_change
 				&& !is_force_change_allowed_stmt(parsetree))
 				ereport(ERROR,
 						(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
 							errmsg(gettext_noop("you must change your password first."))));
+
+			/*
+			 * The only ALTER ROLE allowed while a password change is forced
+			 * is a password change of the session's own role: changing the
+			 * password of another role must not lift the restriction. The
+			 * role to compare with is the one that logged in, not the
+			 * current role that SET ROLE can change.
+			 */
+			if (nodeTag(parsetree) == T_AlterRoleStmt && force_change)
+			{
+				AlterRoleStmt *astmt = (AlterRoleStmt *) parsetree;
+
+				if (!alter_role_has_password(astmt)
+					|| get_rolespec_oid(astmt->role, true) != GetAuthenticatedUserId())
+					ereport(ERROR,
+							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+								errmsg(gettext_noop("you must change your password first."))));
+			}
 		}
 
 		switch (nodeTag(parsetree))
@@ -2981,9 +4269,6 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 				
 					/* check the validity of the username */
 					username_check(stmt->newname, NULL);
-
-					/* rename the user in the history table */
-					rename_user_in_history(stmt->subname, stmt->newname);
 				}
 				break;
 			}
@@ -2992,11 +4277,10 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 			{
 				AlterRoleStmt *stmt = (AlterRoleStmt *)parsetree;
 				ListCell      *option;
-				char          *password;
-				bool           save_password = false;
-				bool           has_other_option = false;
+				bool	   has_other_option = false;
+				bool	   skip_valid_policy = false;
 #if PG_VERSION_NUM < 90500
-				bool           has_encrypted_password = false;
+				bool	   has_encrypted_password = false;
 #endif
 				DefElem    *dvalidUntil = NULL;
 				DefElem    *dpassword = NULL;
@@ -3026,6 +4310,15 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 					break;
 #endif
 
+				/*
+				 * pg_upgrade restores rolvaliduntil as catalog data, so binary
+				 * upgrade behaves as if the VALID UNTIL policy GUCs were 0. Roles
+				 * listed in credcheck.whitelist_password_valid are exempted from
+				 * the VALID UNTIL policy too (issue #96).
+				 */
+				skip_valid_policy = IsBinaryUpgrade ||
+					is_in_whitelist(stmt->role->rolename, password_valid_whitelist);
+
 				/* Extract options from the statement node tree */
 				foreach(option, stmt->options)
 				{
@@ -3054,26 +4347,61 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 					}
 				}
 
-				if (dpassword == NULL && force_change_password)
+				/*
+				 * PASSWORD NULL removes the password, this is not the
+				 * password change that is expected.
+				 */
+				if ((dpassword == NULL || dpassword->arg == NULL) && force_change)
 						ereport(ERROR,
 							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
 								errmsg(gettext_noop("you must change your password first."))));
 
+				/*
+				 * Only one change per transaction, or the initial password could
+				 * be set back before the commit.
+				 */
+				if (force_change && fc_lift_nestlevel > 0)
+						ereport(ERROR,
+							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+								errmsg(gettext_noop("the password has already been changed in this transaction."))));
+
+				/* Setting the same password again is not a change either. */
+				if (force_change &&
+					is_current_password(stmt->role->rolename, strVal(dpassword->arg)))
+						ereport(ERROR,
+							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+								errmsg(gettext_noop("the new password must be different from the current one."))));
+
 				/* check the password set */
 				if (dpassword && dpassword->arg)
 				{
-					password = strVal(dpassword->arg);
-#if PG_VERSION_NUM >= 90500
-					save_password = check_password_reuse(stmt->role->rolename, password);
-#else
-					save_password = check_password_reuse(stmt->role, password);
-#endif
+					Oid		target = get_role_oid(stmt->role->rolename, true);
+
+					/*
+					 * Serialize the password changes of a role until the end
+					 * of the transaction, so that the reuse check of a
+					 * concurrent change sees this one once it is committed.
+					 * This does not conflict with the AccessShareLock taken
+					 * when a dependency on the role is recorded.
+					 */
+					if (OidIsValid(target))
+						LockSharedObject(AuthIdRelationId, target, 0,
+										 ShareUpdateExclusiveLock);
+
+					/* checked and saved into the history on success */
+					hist_save_user = pstrdup(stmt->role->rolename);
+					hist_save_password = pstrdup(strVal(dpassword->arg));
+					hist_save_target = target;
 				}
 				/*
 				 * when the user change his password, automatically set the valid until
 				 * date to now() + password_valid_until days if password_valid_until is set.
+				 * Any other ALTER ROLE must not touch it, or an expired password would
+				 * become valid again. Skipped during binary upgrade and for roles in
+				 * credcheck.whitelist_password_valid.
 				 */
-				if (!dvalidUntil && password_valid_until > 0)
+				if (!dvalidUntil && dpassword != NULL && dpassword->arg != NULL
+					&& password_valid_until > 0 && !skip_valid_policy)
 				{
 					Timestamp dt_now = GetCurrentTimestamp();
 					struct pg_tm tt, *tm = &tt;
@@ -3115,7 +4443,7 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 					 * would run as the bootstrap superuser.
 					 */
 #if PG_VERSION_NUM >= 90500
-					if (!superuser() && dpassword != NULL && !has_other_option
+					if (!superuser() && !has_other_option
 						&& get_rolespec_oid(stmt->role, false) == GetUserId())
 #else
 					if (!superuser() && (dpassword != NULL || has_encrypted_password)
@@ -3126,7 +4454,7 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 				}
 
 				/* when a valid until date is set check that it is > to password_valid_until */
-				if (dvalidUntil && dvalidUntil->arg && password_valid_until > 0)
+				if (dvalidUntil && dvalidUntil->arg && password_valid_until > 0 && !skip_valid_policy)
 				{
 					int valid_until = check_valid_until(strVal(dvalidUntil->arg));
 					if (valid_until < password_valid_until)
@@ -3135,7 +4463,7 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 								errmsg(gettext_noop("the VALID UNTIL option must have a date older than %d days"), password_valid_until)));
 				}
 				/* check that the valid until date is not under the limit of days */
-				if (dvalidUntil && dvalidUntil->arg)
+				if (dvalidUntil && dvalidUntil->arg && !skip_valid_policy)
 				{
 					int valid_max = check_valid_until(strVal(dvalidUntil->arg));
 					if (password_valid_until > 0 && valid_max < password_valid_until)
@@ -3148,23 +4476,9 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 								errmsg(gettext_noop("the VALID UNTIL option must NOT have a date beyond %d days"), password_valid_max)));
 				}
 
-				/* The password can be saved into the history */
-				if (save_password)
-#if PG_VERSION_NUM >= 90500
-					save_password_in_history(stmt->role->rolename, password);
-#else
-					save_password_in_history(stmt->role, password);
-#endif
-				if (force_change_password)
-				{
-					/* RESET variable, valuestr = NULL*/
-#if PG_VERSION_NUM >= 90500
-					set_force_change_password(InvalidOid, get_role_oid(stmt->role->rolename, true), NULL);
-#else
-					set_force_change_password(InvalidOid, get_role_oid(stmt->role, true), NULL);
-#endif
-					force_change_password = false;
-				}
+				/* Own password changed: lift the restriction on success */
+				if (force_change && dpassword != NULL)
+					force_reset_roleid = get_role_oid(stmt->role->rolename, true);
 
 				break;
 			}
@@ -3183,11 +4497,17 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 				 * roles (so users must change their password quickly) while
 				 * keeping a longer password_valid_until window for existing
 				 * roles that change their password (see issue #77).
+				 * pg_upgrade restores rolvaliduntil as catalog data, so binary
+				 * upgrade behaves as if the VALID UNTIL policy GUCs were 0. Roles
+				 * listed in credcheck.whitelist_password_valid are exempted from
+				 * the VALID UNTIL policy too (issue #96).
 				 */
-				int	     create_valid = (password_valid_min > 0) ?
+				bool	    skip_valid_policy = IsBinaryUpgrade ||
+										is_in_whitelist(stmt->role, password_valid_whitelist);
+				int	     create_valid = skip_valid_policy ? 0 :
+										(password_valid_min > 0) ?
 										password_valid_min : password_valid_until;
-				bool	    save_password = false;
-				char	   *password;
+				int	     max_valid = skip_valid_policy ? 0 : password_valid_max;
 				DefElem    *dpassword = NULL;
 				DefElem    *dvalidUntil = NULL;
 
@@ -3213,8 +4533,9 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 				}
 				if (dpassword && dpassword->arg)
 				{
-					password = strVal(dpassword->arg);
-					save_password = check_password_reuse(stmt->role, password);
+					/* checked and saved into the history on success */
+					hist_save_user = pstrdup(stmt->role);
+					hist_save_password = pstrdup(strVal(dpassword->arg));
 				}
 				/*
 				 * At user creation automatically set the valid until date to
@@ -3260,14 +4581,14 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 					valid_until = check_valid_until(strVal(dvalidUntil->arg));
 					has_valid_until = true;
 				}
-				if (dvalidUntil && dvalidUntil->arg && password_valid_max > 0)
+				if (dvalidUntil && dvalidUntil->arg && max_valid > 0)
 				{
 					valid_max = check_valid_until(strVal(dvalidUntil->arg));
 					has_valid_until = true;
 				}
 
 				/* check that a VALID UNTIL option is present */
-				if ( !has_valid_until && (create_valid > 0 || password_valid_max > 0) )
+				if ( !has_valid_until && (create_valid > 0 || max_valid > 0) )
 					ereport(ERROR,
 						(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
 							errmsg(gettext_noop("require a VALID UNTIL option"))));
@@ -3279,37 +4600,13 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 							errmsg(gettext_noop("require a VALID UNTIL option with a date older than %d days"), create_valid)));
 
 				/* check that we do not exceed the number of days for password validity */
-				if (password_valid_max > 0 && valid_max > password_valid_max)
+				if (max_valid > 0 && valid_max > max_valid)
 					ereport(ERROR,
 						(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-							errmsg(gettext_noop("require a VALID UNTIL option with a date NOT beyond %d days"), password_valid_max)));
-
-				/* The password can be saved into the history */
-				if (save_password)
-					save_password_in_history(stmt->role, password);
+							errmsg(gettext_noop("require a VALID UNTIL option with a date NOT beyond %d days"), max_valid)));
 
 				strcpy(load_roleid, stmt->role);
 
-				break;
-			}
-
-			case T_DropRoleStmt:
-			{
-				DropRoleStmt *stmt = (DropRoleStmt *)parsetree;
-				ListCell   *item;
-
-				foreach(item, stmt->roles)
-				{
-#if PG_VERSION_NUM >= 90500
-					RoleSpec   *rolspec = lfirst(item);
-
-					remove_user_from_history(rolspec->rolename);
-#else
-					const char *role = strVal(lfirst(item));
-
-					remove_user_from_history(role);
-#endif
-				}
 				break;
 			}
 
@@ -3329,18 +4626,66 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 							| SECURITY_RESTRICTED_OPERATION);
 	}
 
-	if (prev_ProcessUtility)
-		prev_ProcessUtility(PEL_PROCESSUTILITY_ARGS);
-	else
-		standard_ProcessUtility(PEL_PROCESSUTILITY_ARGS);
+	cc_run_utility(PEL_PROCESSUTILITY_ARGS);
 
 	/* Restore user's privileges */
 	if (use_superuser_priv)
 		SetUserIdAndSecContext(save_userid, save_sec_context);
 
-	if (MyProcPort != NULL && NOT_IN_PARALLEL_WORKER &&
-			(context == PROCESS_UTILITY_TOPLEVEL || context == PROCESS_UTILITY_QUERY)
-	   )
+	/*
+	 * The statement succeeded, queue the history changes: they are applied
+	 * when the transaction commits.
+	 */
+#if PG_VERSION_NUM >= 120000
+	/*
+	 * The reuse policy is only checked now that PostgreSQL has accepted the
+	 * statement, the error cancels it. Before, a user without privilege on the
+	 * role was able to find its password: the reuse error was raised when the
+	 * password was in the history and "permission denied" when it was not.
+	 */
+	if (hist_save_user != NULL &&
+		check_password_reuse(hist_save_user, hist_save_target, hist_save_password))
+	{
+		/*
+		 * Hash the password with the OID of the role, which exists now even
+		 * for CREATE ROLE, and only keep the hash.
+		 */
+		Oid			saved_roleid = get_role_oid(hist_save_user, true);
+
+		if (OidIsValid(saved_roleid))
+		{
+			char	   *hash = ph_password_hash(hist_save_password, saved_roleid);
+
+			ph_queue(PH_OP_SAVE, hist_save_user, NULL, hash);
+			pfree(hash);
+		}
+		memset(hist_save_password, 0, strlen(hist_save_password));
+		pfree(hist_save_password);
+	}
+	/* rename or remove the roles in the history once it is done */
+	if (role_change != NULL)
+		ph_queue_role_change(role_change, drop_oids);
+#endif
+	if (force_reset_roleid != InvalidOid)
+	{
+		/* RESET the role setting, valuestr = NULL */
+		set_force_change_password(InvalidOid, force_reset_roleid, NULL);
+
+		/*
+		 * The flag of this session is only cleared when the transaction
+		 * commits: until then the password is not changed and the session
+		 * must not be able to do anything else, it could roll back after.
+		 */
+		if (fc_lift_nestlevel == 0)
+			fc_lift_nestlevel = GetCurrentTransactionNestLevel();
+	}
+
+	/*
+	 * Same contexts as the checks above: a role created from a DO block or a
+	 * function must change its password at first login too.
+	 */
+	if (IN_USER_SESSION &&
+		(context == PROCESS_UTILITY_TOPLEVEL || context == PROCESS_UTILITY_QUERY))
 	{
 		if (load_roleid[0] != '\0')
 			roleid = get_role_oid(load_roleid, true);
@@ -3515,14 +4860,66 @@ pgph_tab_init(void)
 	pgph_hdr->freehead = (pgph_max > 0) ? 0 : -1;
 }
 
+static inline uint32 pgph_bucket_of(pgphHashKey *key);
+static pgphEntry *pgph_tab_find(pgphHashKey *key);
+
+/*
+ * Rebuild the buckets and the free list from the content of the slots. The
+ * file can come from a base backup taken while it was modified, or have been
+ * partially written before a crash of the system: following a damaged list can
+ * loop forever or read out of the mapping. Only done by the first process, at
+ * startup.
+ */
+static void
+pgph_tab_rebuild(void)
+{
+	int32		i;
+	int32		nused = 0;
+	int32		old_nused = pgph_hdr->nused;
+
+	for (i = 0; i < (int32) pgph_hdr->nbuckets; i++)
+		pgph_buckets[i] = -1;
+	pgph_hdr->freehead = -1;
+
+	for (i = (int32) pgph_hdr->capacity - 1; i >= 0; i--)
+	{
+		PgphSlot   *s = &pgph_slots[i];
+		pgphHashKey *key = &s->entry.key;
+
+		if (s->used == 1 && key->rolename[0] != '\0'
+			&& memchr(key->rolename, '\0', sizeof(key->rolename)) != NULL
+			&& memchr(key->password_hash, '\0', sizeof(key->password_hash)) != NULL
+			&& pgph_tab_find(key) == NULL)
+		{
+			uint32		b = pgph_bucket_of(key);
+
+			s->next = pgph_buckets[b];
+			pgph_buckets[b] = i;
+			nused++;
+		}
+		else
+		{
+			s->used = 0;
+			s->next = pgph_hdr->freehead;
+			pgph_hdr->freehead = i;
+		}
+	}
+	pgph_hdr->nused = nused;
+
+	if (nused != old_nused)
+		ereport(LOG,
+				(errmsg("credcheck: password history repaired, %d entries found instead of %d",
+						nused, old_nused)));
+}
+
 static inline uint32
 pgph_bucket_of(pgphHashKey *key)
 {
-#if PG_VERSION_NUM >= 120000
-	uint32	h = hash_bytes((const unsigned char *) key, sizeof(pgphHashKey));
+	uint32	h;
+#if PG_VERSION_NUM >= 130000
+	h = hash_bytes((const unsigned char *) key, sizeof(pgphHashKey));
 #else
-	uint32	h = DatumGetUInt32(hash_any((const unsigned char *) key,
-										sizeof(pgphHashKey)));
+	h = DatumGetUInt32(hash_any((const unsigned char *) key, sizeof(pgphHashKey)));
 #endif
 
 	return h % pgph_hdr->nbuckets;
@@ -3642,12 +5039,6 @@ pgph_tab_rekey(pgphEntry *entry, pgphHashKey *newkey)
 	pgph_buckets[newb] = idx;
 }
 
-static int32
-pgph_tab_count(void)
-{
-	return pgph_hdr ? pgph_hdr->nused : 0;
-}
-
 static void
 pgph_msync(int flags)
 {
@@ -3687,7 +5078,8 @@ pgph_slurp_legacy(int32 *n_out)
 	if (fread(&header, sizeof(uint32), 1, f) != 1
 		|| fread(&ver, sizeof(uint32), 1, f) != 1
 		|| fread(&num, sizeof(int32), 1, f) != 1
-		|| header != PGPH_FILE_HEADER || ver != PGPH_VERSION || num <= 0)
+		|| header != PGPH_FILE_HEADER || ver != PGPH_VERSION
+		|| num <= 0 || num > INT_MAX / 1024)	/* same bound as the mmap store */
 	{
 		FreeFile(f);
 		return NULL;			/* not a legacy dump (e.g. our mmap store) */
@@ -3715,6 +5107,94 @@ pgph_slurp_legacy(int32 *n_out)
 	/* archive the legacy file so the mmap store can take the canonical name */
 	(void) durable_rename(PGPH_DUMP_FILE, PGPH_DUMP_FILE ".legacy-migrated", LOG);
 
+	return buf;
+}
+
+/* qsort comparator, most recent password first */
+static int
+pgph_newest_first_cmp(const void *lhs, const void *rhs)
+{
+	TimestampTz l = ((const pgphEntry *) lhs)->password_date;
+	TimestampTz r = ((const pgphEntry *) rhs)->password_date;
+
+	if (l > r)
+		return -1;
+	else if (l < r)
+		return +1;
+	return 0;
+}
+
+/*
+ * The layout of the store depends on credcheck.history_max_size. When this
+ * parameter has changed since the store was created, read its entries into a
+ * malloc'd array so that the caller can insert them into the new store, or the
+ * change would silently erase the history and disable the reuse policy. If the
+ * new store is smaller the oldest passwords are lost. Returns NULL (and *n_out
+ * = 0) when there is nothing to convert. As for pgph_slurp_legacy(), it must
+ * run before the file is mapped because the file is resized at that time.
+ */
+static pgphEntry *
+pgph_slurp_resized(int32 *n_out)
+{
+	FILE	   *f;
+	PgphMmapHeader hdr;
+	PgphSlot	slot;
+	pgphEntry  *buf;
+	int32		n = 0;
+	uint32		i;
+
+	*n_out = 0;
+
+	f = AllocateFile(PGPH_DUMP_FILE, PG_BINARY_R);
+	if (f == NULL)
+		return NULL;
+
+	if (fread(&hdr, sizeof(hdr), 1, f) != 1
+		|| hdr.magic != PGPH_MMAP_MAGIC || hdr.version != PGPH_MMAP_VERSION
+		|| hdr.capacity == (uint32) pgph_max
+		|| hdr.capacity == 0 || hdr.capacity > INT_MAX / 1024
+		|| hdr.nbuckets != hdr.capacity
+		|| fseeko(f, (off_t) pgph_slots_off(hdr.nbuckets), SEEK_SET) != 0)
+	{
+		FreeFile(f);
+		return NULL;
+	}
+
+	buf = (pgphEntry *) malloc((Size) hdr.capacity * sizeof(pgphEntry));
+	if (buf == NULL)
+	{
+		/* do not go further, the history would be erased */
+		ereport(FATAL,
+				(errcode(ERRCODE_OUT_OF_MEMORY),
+				 errmsg("credcheck: out of memory resizing the password history")));
+	}
+
+	for (i = 0; i < hdr.capacity; i++)
+	{
+		if (fread(&slot, sizeof(slot), 1, f) != 1)
+			break;
+		if (slot.used != 1)
+			continue;
+		slot.entry.key.rolename[NAMEDATALEN - 1] = '\0';
+		slot.entry.key.password_hash[PG_SHA256_DIGEST_STRING_LENGTH - 1] = '\0';
+		buf[n++] = slot.entry;
+	}
+	FreeFile(f);
+
+	if (n > pgph_max)
+	{
+		qsort(buf, n, sizeof(pgphEntry), pgph_newest_first_cmp);
+		ereport(WARNING,
+				(errmsg("credcheck: the %d oldest entries of the password history are removed",
+						n - pgph_max),
+				 errhint("credcheck.history_max_size is lower than the number of entries.")));
+		n = pgph_max;
+	}
+	ereport(LOG,
+			(errmsg("credcheck: password history resized from %u to %d entries, %d in use",
+					hdr.capacity, pgph_max, n)));
+
+	*n_out = n;
 	return buf;
 }
 
@@ -3792,7 +5272,15 @@ pgph_shmem_startup(void)
 	pgphEntry  *migrated = NULL;
 	int32	migrated_n = 0;
 
-	/* reset in case this is a restart within the postmaster */
+	/*
+	 * Reset in case this is a restart within the postmaster. The mapping of the
+	 * file is not released with the shared memory, do it here or there is one
+	 * more after each crash of a backend (issue #114).
+	 */
+#ifndef WIN32
+	if (pgph_base != NULL && pgph_mmap_size > 0)
+		(void) munmap(pgph_base, pgph_mmap_size);
+#endif
 	pgph = NULL;
 	pgph_hash = NULL;
 	pgph_base = NULL;
@@ -3827,6 +5315,8 @@ pgph_shmem_startup(void)
 		}
 
 		migrated = pgph_slurp_legacy(&migrated_n);
+		if (migrated == NULL)
+			migrated = pgph_slurp_resized(&migrated_n);
 	}
 
 	/* Attach the memory-mapped store (every process maps it locally). */
@@ -3839,10 +5329,13 @@ pgph_shmem_startup(void)
 		/* Keep an existing valid 6.0 store; otherwise start empty. */
 		if (!(pgph_hdr->magic == PGPH_MMAP_MAGIC
 			  && pgph_hdr->version == PGPH_MMAP_VERSION
-			  && pgph_hdr->capacity == (uint32) pgph_max))
+			  && pgph_hdr->capacity == (uint32) pgph_max
+			  && pgph_hdr->nbuckets == (uint32) pgph_max))
 			pgph_tab_init();
+		else
+			pgph_tab_rebuild();
 
-		/* Re-insert migrated legacy entries, if any. */
+		/* Re-insert the entries of a legacy or resized store, if any. */
 		if (migrated != NULL)
 		{
 			int32	i;
@@ -3889,18 +5382,59 @@ pgph_entry_alloc(pgphHashKey *key, TimestampTz password_date)
 	return entry;
 }
 
+/*
+ * Remove an entry of the auth failure cache to make room for a new one: the
+ * oldest among those with the lowest number of failures. The roles that are
+ * banned are never removed, otherwise failures on other roles would lift a
+ * ban. Returns false if there is nothing to remove. The caller must hold
+ * pgaf->lock exclusively.
+ */
+static bool
+pgaf_entry_evict(void)
+{
+	HASH_SEQ_STATUS hash_seq;
+	pgafEntry  *entry;
+	pgafHashKey victim;
+	float		victim_count = 0;
+	TimestampTz victim_date = 0;
+	bool		found = false;
+
+	hash_seq_init(&hash_seq, pgaf_hash);
+	while ((entry = hash_seq_search(&hash_seq)) != NULL)
+	{
+		if (entry->failure_count >= fail_max)
+			continue;
+		if (!found || entry->failure_count < victim_count
+			|| (entry->failure_count == victim_count
+				&& entry->last_failure < victim_date))
+		{
+			victim = entry->key;
+			victim_count = entry->failure_count;
+			victim_date = entry->last_failure;
+			found = true;
+		}
+	}
+	if (!found)
+		return false;
+
+	elog(DEBUG1, "auth failure cache is full, remove the entry of role %u", victim.roleid);
+	hash_search(pgaf_hash, &victim, HASH_REMOVE, NULL);
+
+	return true;
+}
+
 static pgafEntry *
 pgaf_entry_alloc(pgafHashKey *key, float failure_count)
 {
 	pgafEntry  *entry;
 	bool	found;
 
-	if (hash_get_num_entries(pgaf_hash) >= pgph_max)
+	if (hash_get_num_entries(pgaf_hash) >= pgaf_max && !pgaf_entry_evict())
 	{
 		ereport(LOG,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
 				 errmsg("can not allocate enough memory for new entry in auth failure cache."),
-				 errhint("You shoul increase credcheck.history_max_size.")));
+				 errhint("You should increase credcheck.auth_failure_cache_size.")));
 		return NULL;
 	}
 
@@ -3916,6 +5450,7 @@ pgaf_entry_alloc(pgafHashKey *key, float failure_count)
 		 * from a previously banned role and show up wrongly in pg_banned_role.
 		 */
 		entry->failure_count = failure_count;
+		entry->last_failure = GetCurrentTimestamp();
 		if (failure_count >= fail_max)
 			entry->banned_date = GetCurrentTimestamp();
 		else
@@ -4092,6 +5627,13 @@ pg_password_history_internal(FunctionCallInfo fcinfo)
 	MemoryContext oldcontext;
 	int32	_i;
 	pgphEntry  *entry;
+	/*
+	 * The hash is a single round of (HMAC-)SHA256 and the one of the current
+	 * password is in the history: it is much easier to break than the verifier
+	 * stored in pg_authid. Like pg_authid.rolpassword, only show it to the
+	 * superusers, the members of pg_read_all_stats get a NULL.
+	 */
+	bool		show_hash = superuser();
 
 	/* Safety check... */
 	if (!pgph || !pgph_hash)
@@ -4171,7 +5713,10 @@ pg_password_history_internal(FunctionCallInfo fcinfo)
 
 		values[i++] = CStringGetDatum(entry->key.rolename);
 		values[i++] = TimestampTzGetDatum(entry->password_date);
-		values[i++] = CStringGetTextDatum(entry->key.password_hash);
+		if (show_hash)
+			values[i++] = CStringGetTextDatum(entry->key.password_hash);
+		else
+			nulls[i++] = true;
 
 		tuplestore_putvalues(tupstore, tupdesc, values, nulls);
 	}
@@ -4230,6 +5775,9 @@ pg_password_history_timestamp(PG_FUNCTION_ARGS)
 		if (strcmp(entry->key.rolename, username) == 0)
 		{
 			entry->password_date = new_timestamp;
+#if PG_VERSION_NUM >= 150000
+			credcheck_xlog_pwd_add(username, entry->key.password_hash, new_timestamp);
+#endif
 			num_changed++;
 		}
 	}
@@ -4238,7 +5786,8 @@ pg_password_history_timestamp(PG_FUNCTION_ARGS)
 	if (num_changed > 0)
 	{
 #if PG_VERSION_NUM >= 150000
-		credcheck_xlog_pwd_timestamp(username, new_timestamp);
+		/* See credcheck_xlog_pwd_reset() for why we flush. */
+		XLogFlush(XactLastRecEnd);
 #endif
 		flush_password_history();
 	}
@@ -4297,143 +5846,412 @@ query_has_password(const char *s)
 	return false;
 }
 
-/* Advance past whitespace. */
-static char *
-skip_ws(char *p)
+/*
+ * Password masking lexer (no_password_logging, pg_lastlog).
+ *
+ * The text is scanned as SQL so that the PASSWORD keyword is only matched as
+ * real SQL and not inside comments, quoted identifiers or ordinary data. The
+ * bodies of dollar-quoted strings and string literals that contain the word
+ * "password" are scanned again as SQL, so that a password in a DO block, a
+ * function body or EXECUTE text is masked too (issue #88). Inside a string
+ * literal a quote is written as two quotes, so a nested scan uses a quote
+ * length 'q' that doubles at each level: a literal at level q starts and ends
+ * with q quotes and an embedded quote is 2q quotes.
+ *
+ * Masking overwrites the characters of the secret with '.', in place: the
+ * length of the text never changes.
+ */
+#define MASK_MAX_DEPTH 4
+/* see mask_context() */
+#define MASK_CONTEXT_WINDOW 4096
+
+static void mask_sql(char *p, char *end, int q, int depth);
+
+/*
+ * A backslash is an escape character in an ordinary string constant when
+ * standard_conforming_strings is off, which is no longer possible since
+ * PostgreSQL 19.
+ */
+#if PG_VERSION_NUM >= 190000
+#define PLAIN_STRING_IS_ESTR	false
+#else
+#define PLAIN_STRING_IS_ESTR	(!standard_conforming_strings)
+#endif
+
+/* Is there a run of at least n quotes at p? */
+static bool
+is_quote_run(const char *p, const char *end, int n)
 {
-	while (*p && isspace((unsigned char) *p))
-		p++;
-	return p;
+	if (end - p < n)
+		return false;
+	for (int i = 0; i < n; i++)
+		if (p[i] != '\'')
+			return false;
+	return true;
 }
 
-/* Skip constant SQL string literal.*/
-static char *
-skip_string(char *p, bool estr)
+/* Case-insensitive search of "passw" in [p, end). */
+static bool
+range_has_password(const char *p, const char *end)
 {
-	p++;  /* skip opening quote */
-	while (*p)
+	for (; end - p >= 5; p++)
 	{
-		if (estr && *p == '\\' && p[1] != '\0')
-		{
-			p += 2;
-			continue;
-		}
-		if (*p == '\'')
-		{
-			if (p[1] == '\'')
-			{
-				p += 2;
-				continue;
-			}
-			return p + 1;  /* closing quote */
-		}
-		p++;
+		if (pg_strncasecmp(p, "passw", 5) == 0)
+			return true;
 	}
+	return false;
+}
+
+static char *
+skip_ws(char *p, char *end)
+{
+	while (p < end && isspace((unsigned char) *p))
+		p++;
 	return p;
 }
 
 /*
- * Overwrite the interior of an SQL string literal with '.', preserving the
- * quotes and the literal's overall length. 'p' points at the opening quote.
- * Returns the position just past the closing quote.
+ * If p starts a comment return the position after it, otherwise NULL. A line
+ * comment ends before its newline. Block comments can be nested.
  */
 static char *
-mask_string_literal(char *p, bool estr)
+skip_comment(char *p, char *end)
 {
-	p++;  /* keep opening quote */
-	while (*p)
+	if (p + 1 >= end)
+		return NULL;
+
+	if (p[0] == '-' && p[1] == '-')
 	{
-		if (estr && *p == '\\' && p[1] != '\0')
-		{
-			*p = '.';
-			p[1] = '.';
-			p += 2;
-			continue;
-		}
-		if (*p == '\'')
-		{
-			if (p[1] == '\'')  /* doubled quote -> embedded ' */
-			{
-				*p = '.';
-				p[1] = '.';
-				p += 2;
-				continue;
-			}
-			return p + 1;  /* keep closing quote */
-		}
-		*p = '.';
-		p++;
+		while (p < end && *p != '\n' && *p != '\r')
+			p++;
+		return p;
 	}
-	return p;
+
+	if (p[0] == '/' && p[1] == '*')
+	{
+		int			cdepth = 1;
+
+		p += 2;
+		while (p < end && cdepth > 0)
+		{
+			if (p + 1 < end && p[0] == '/' && p[1] == '*')
+			{
+				cdepth++;
+				p += 2;
+			}
+			else if (p + 1 < end && p[0] == '*' && p[1] == '/')
+			{
+				cdepth--;
+				p += 2;
+			}
+			else
+				p++;
+		}
+		return p;
+	}
+
+	return NULL;
+}
+
+/* Skip whitespace and comments. */
+static char *
+skip_ws_comments(char *p, char *end)
+{
+	char	   *next;
+
+	for (;;)
+	{
+		p = skip_ws(p, end);
+		if ((next = skip_comment(p, end)) == NULL)
+			return p;
+		p = next;
+	}
 }
 
 /*
- * Mask, in place, the value of every PASSWORD '<literal>' (and FDW-style
- * "password '<literal>'") clause found in the SQL text 's'. A small lexer is
- * used so that the PASSWORD keyword is only matched as real SQL: string
- * literals, dollar-quoted strings, quoted identifiers and comments are skipped
- * so the word "password" appearing inside ordinary data never triggers a
- * (corrupting) match.
+ * A string constant can be continued by another one when they are separated
+ * by whitespace with at least one newline, line comments are allowed in
+ * between. If such a segment follows p return the position of its first
+ * quote, otherwise NULL.
+ */
+static char *
+next_string_segment(char *p, char *end, int q)
+{
+	bool		newline = false;
+
+	while (p < end)
+	{
+		if (*p == '\n' || *p == '\r')
+			newline = true;
+		else if (p + 1 < end && p[0] == '-' && p[1] == '-')
+		{
+			p = skip_comment(p, end);
+			continue;
+		}
+		else if (!isspace((unsigned char) *p))
+			break;
+		p++;
+	}
+
+	if (newline && is_quote_run(p, end, q))
+		return p;
+	return NULL;
+}
+
+/*
+ * If p starts a dollar quote ($tag$ or $$), return a pointer to the first
+ * character of its body and set *taglen, otherwise return NULL. As in the
+ * PostgreSQL lexer the tag cannot start with a digit.
+ */
+static char *
+dollar_quote_start(char *p, char *end, size_t *taglen)
+{
+	char	   *t = p + 1;
+
+	if (p >= end || *p != '$')
+		return NULL;
+	if (t < end && isdigit((unsigned char) *t))
+		return NULL;
+	while (t < end && (*t == '_' || isalnum((unsigned char) *t) || IS_HIGHBIT_SET(*t)))
+		t++;
+	if (t >= end || *t != '$')
+		return NULL;
+	*taglen = (size_t) (t - p) + 1;
+	return t + 1;
+}
+
+/*
+ * Find the end of a dollar-quoted body starting at 'body' and closed by the
+ * tag at 'tag'. Returns the position of the closing tag, or 'end'.
+ */
+static char *
+dollar_quote_end(char *body, char *end, const char *tag, size_t taglen)
+{
+	for (; (size_t) (end - body) >= taglen; body++)
+	{
+		if (*body == '$' && strncmp(body, tag, taglen) == 0)
+			return body;
+	}
+	return end;
+}
+
+/*
+ * Mask the passwords in the body of an escape string constant (E'...'), as in
+ * EXECUTE E'ALTER ROLE x PASSWORD \'secret\''. The quotes of the embedded SQL
+ * can be written in many ways here, so everything that follows a PASSWORD
+ * keyword and something that looks like a quote is masked.
  */
 static void
-mask_passwords(char *s)
+mask_estr_body(char *p, char *end)
 {
-	char *p = s;
-
-	if (s == NULL)
-		return;
-
-	while (*p)
+	for (; end - p > 8; p++)
 	{
-		unsigned char c = (unsigned char) *p;
+		char	   *v;
 
-		/* line comment */
-		if (c == '-' && p[1] == '-')
+		if (pg_strncasecmp(p, "password", 8) != 0)
+			continue;
+
+		v = p + 8;
+		while (v < end)
 		{
-			p += 2;
-			while (*p && *p != '\n')
-				p++;
+			if (isspace((unsigned char) *v) || *v == '=' || *v == '>' || *v == ':')
+				v++;
+			else if (end - v >= 2 && *v == '\\' && strchr("nrt", v[1]) != NULL)
+				v += 2;
+			else
+				break;
+		}
+		/* E'..' or U&'..' inside the string */
+		if (end - v >= 2 && (*v == 'E' || *v == 'e') && (v[1] == '\'' || v[1] == '\\'))
+			v++;
+		else if (end - v >= 2 && (*v == 'U' || *v == 'u') && v[1] == '&')
+			v += 2;
+
+		if (v < end && (*v == '\'' || *v == '\\' || *v == '$'))
+		{
+			memset(v, '.', end - v);
+			return;
+		}
+	}
+}
+
+/*
+ * Handle a string literal of quote length q starting at p (on its first
+ * quote). The body is masked when 'mask' is true, otherwise scanned again as
+ * SQL if it may contain a password. Returns the position after the literal.
+ */
+static char *
+lex_string(char *p, char *end, int q, bool estr, bool mask, int depth)
+{
+	char	   *body = p + q;
+	char	   *b = body;
+
+	while (b < end)
+	{
+		if (estr && *b == '\\' && b + 1 < end)
+		{
+			if (mask)
+				b[0] = b[1] = '.';
+			b += 2;
 			continue;
 		}
-
-		/* block comment (PostgreSQL allows nesting) */
-		if (c == '/' && p[1] == '*')
+		if (is_quote_run(b, end, 2 * q))
 		{
-			int depth = 1;
+			/* embedded quote */
+			if (mask)
+				memset(b, '.', 2 * q);
+			b += 2 * q;
+			continue;
+		}
+		if (is_quote_run(b, end, q))
+		{
+			if (!mask && estr)
+				mask_estr_body(body, b);
+			else if (!mask && depth < MASK_MAX_DEPTH
+				&& range_has_password(body, b))
+				mask_sql(body, b, 2 * q, depth + 1);
+			return b + q;
+		}
+		if (mask)
+			*b = '.';
+		b++;
+	}
+	/* unterminated (for example truncated text): handled up to the end */
+	if (!mask && estr)
+		mask_estr_body(body, end);
+	else if (!mask && depth < MASK_MAX_DEPTH && range_has_password(body, end))
+		mask_sql(body, end, 2 * q, depth + 1);
+	return end;
+}
 
-			p += 2;
-			while (*p && depth > 0)
-			{
-				if (p[0] == '/' && p[1] == '*')
-				{
-					depth++;
-					p += 2;
-				}
-				else if (p[0] == '*' && p[1] == '/')
-				{
-					depth--;
-					p += 2;
-				}
-				else
-					p++;
-			}
+/*
+ * Handle a dollar-quoted string starting at p. The body is masked when
+ * 'mask' is true, otherwise scanned again as SQL. Returns the position after
+ * the closing tag, or NULL if p does not start a dollar quote.
+ */
+static char *
+lex_dollar(char *p, char *end, int q, bool mask, int depth)
+{
+	size_t		taglen;
+	char	   *body = dollar_quote_start(p, end, &taglen);
+	char	   *close;
+
+	if (body == NULL)
+		return NULL;
+	close = dollar_quote_end(body, end, p, taglen);
+	if (mask)
+		memset(body, '.', close - body);
+	else if (depth < MASK_MAX_DEPTH && range_has_password(body, close))
+		mask_sql(body, close, q, depth + 1);
+	return (close < end) ? close + taglen : end;
+}
+
+/* Position of what follows a PASSWORD keyword: skip comments and operator. */
+static char *
+password_value_start(char *p, char *end)
+{
+	char	   *lit = skip_ws_comments(p, end);
+
+	/* named argument: password => '...' / password := '...' */
+	if (end - lit >= 2 && ((lit[0] == '=' && lit[1] == '>') ||
+						   (lit[0] == ':' && lit[1] == '=')))
+		lit = skip_ws_comments(lit + 2, end);
+	/* PASSWORD = '...' is a common mistake: rejected, but the text is logged */
+	else if (lit < end && *lit == '=')
+		lit = skip_ws_comments(lit + 1, end);
+
+	return lit;
+}
+
+/*
+ * Names whose value is masked: PASSWORD, and the sslpassword option of the
+ * foreign data wrappers based on libpq.
+ */
+static bool
+is_password_name(const char *name, size_t len)
+{
+	return (len == 8 && pg_strncasecmp(name, "password", 8) == 0) ||
+		(len == 11 && pg_strncasecmp(name, "sslpassword", 11) == 0);
+}
+
+/*
+ * Mask the value following a PASSWORD keyword (or a "password" named
+ * argument) if it is a literal. Returns the position to continue from.
+ */
+static char *
+mask_password_value(char *p, char *end, int q, int depth)
+{
+	char	   *lit = password_value_start(p, end);
+	char	   *next;
+	bool		estr = false;
+
+	if (lit < end && (*lit == 'E' || *lit == 'e') && is_quote_run(lit + 1, end, q))
+	{
+		/* E'...' escape string constant */
+		estr = true;
+		lit++;
+	}
+	else if (end - lit >= 2 && (lit[0] == 'U' || lit[0] == 'u') && lit[1] == '&'
+			 && is_quote_run(lit + 2, end, q))
+	{
+		/* U&'...' string constant with Unicode escapes */
+		lit += 2;
+	}
+	else if (!is_quote_run(lit, end, q))
+	{
+		if ((next = lex_dollar(lit, end, q, true, depth)) != NULL)
+			return next;
+		/* PASSWORD NULL / PASSWORD $1 / ...: nothing to mask */
+		return p;
+	}
+	else
+		estr = PLAIN_STRING_IS_ESTR;
+
+	/* mask the literal and the segments that continue it on other lines */
+	do
+	{
+		next = lex_string(lit, end, q, estr, true, depth);
+	} while ((lit = next_string_segment(next, end, q)) != NULL);
+
+	return next;
+}
+
+static void
+mask_sql(char *p, char *end, int q, int depth)
+{
+	int			paren = 0;
+	int			mask_paren = -1;	/* inside pg_check_password(...) */
+
+	while (p < end)
+	{
+		unsigned char c = (unsigned char) *p;
+		char	   *next;
+
+		/* line or block comment */
+		if ((next = skip_comment(p, end)) != NULL)
+		{
+			p = next;
 			continue;
 		}
 
 		/* quoted identifier */
 		if (c == '"')
 		{
-			p++;
-			while (*p)
+			char	   *start = ++p;
+
+			while (p < end)
 			{
 				if (*p == '"')
 				{
-					if (p[1] == '"')
+					if (p + 1 < end && p[1] == '"')
 					{
 						p += 2;
 						continue;
 					}
 					p++;
+					/* "password" is also a valid name for an option */
+					if (is_password_name(start, p - start - 1))
+						p = mask_password_value(p, end, q, depth);
 					break;
 				}
 				p++;
@@ -4441,84 +6259,199 @@ mask_passwords(char *s)
 			continue;
 		}
 
-		/* dollar-quoted string: $tag$ ... $tag$ */
-		if (c == '$')
+		/* dollar-quoted string */
+		if (c == '$' && (next = lex_dollar(p, end, q, mask_paren >= 0, depth)) != NULL)
 		{
-			char	*tagend = p + 1;
-
-			while (*tagend &&
-				   (*tagend == '_' || isalnum((unsigned char) *tagend)))
-				tagend++;
-
-			if (*tagend == '$')
-			{
-				size_t	  taglen = (size_t) (tagend - p) + 1;
-				char	*body = tagend + 1;
-
-				for (; *body; body++)
-				{
-					if (*body == '$' && strncmp(body, p, taglen) == 0)
-					{
-						body += taglen;
-						break;
-					}
-				}
-				p = body;
-				continue;
-			}
-			/* not a dollar quote */
-			p++;
+			p = next;
 			continue;
 		}
 
-		/* ordinary string literal */
-		if (c == '\'')
+		/* string literal */
+		if (is_quote_run(p, end, q))
 		{
-			p = skip_string(p, false);
+			p = lex_string(p, end, q, PLAIN_STRING_IS_ESTR, mask_paren >= 0, depth);
+			continue;
+		}
+
+		if (c == '(')
+		{
+			paren++;
+			p++;
+			continue;
+		}
+		if (c == ')')
+		{
+			if (paren == mask_paren)
+				mask_paren = -1;
+			if (paren > 0)
+				paren--;
+			p++;
 			continue;
 		}
 
 		/* identifier or keyword */
-		if (c == '_' || isalpha(c))
+		if (c == '_' || isalpha(c) || IS_HIGHBIT_SET(c))
 		{
-			char	*start = p;
-			size_t	  len;
+			char	   *start = p;
+			size_t		len;
 
 			p++;
-			while (*p == '_' || *p == '$' || isalnum((unsigned char) *p))
+			while (p < end && (*p == '_' || *p == '$' || isalnum((unsigned char) *p)
+							   || IS_HIGHBIT_SET(*p)))
 				p++;
 			len = (size_t) (p - start);
 
-			/* E'...' / e'...' escape string constant */
-			if (len == 1 && (start[0] == 'E' || start[0] == 'e') &&
-				*p == '\'')
+			/* E'...' escape string constant */
+			if (len == 1 && (start[0] == 'E' || start[0] == 'e')
+				&& is_quote_run(p, end, q))
 			{
-				p = skip_string(p, true);
+				p = lex_string(p, end, q, true, mask_paren >= 0, depth);
 				continue;
 			}
 
-			if (len == 8 && pg_strncasecmp(start, "password", 8) == 0)
+			if (is_password_name(start, len))
 			{
-				char	*lit = skip_ws(p);
-				bool	    estr = false;
+				p = mask_password_value(p, end, q, depth);
+				continue;
+			}
 
-				if ((*lit == 'E' || *lit == 'e') && lit[1] == '\'')
-				{
-					estr = true;
-					lit++;
-				}
+			/* every literal argument of pg_check_password() is masked */
+			if (len == 17 && pg_strncasecmp(start, "pg_check_password", 17) == 0)
+			{
+				char	   *lp = skip_ws(p, end);
 
-				if (*lit == '\'')
+				if (lp < end && *lp == '(' && mask_paren < 0)
 				{
-					/* PASSWORD 'secret'  ->  PASSWORD '......' */
-					p = mask_string_literal(lit, estr);
-					continue;
+					paren++;
+					mask_paren = paren;
+					p = lp + 1;
 				}
-				/* PASSWORD NULL / PASSWORD $n / etc: nothing to mask */
 			}
 			continue;
 		}
 		p++;
+	}
+}
+
+/*
+ * Mask, in place, the passwords found in the SQL text 's': the value of every
+ * PASSWORD '<literal>' clause (including FDW-style "password '<literal>'"
+ * options and dollar-quoted values), the same inside DO blocks, routine
+ * bodies and other string literals, and the arguments of pg_check_password().
+ */
+static void
+mask_passwords(char *s)
+{
+	if (s == NULL)
+		return;
+
+	mask_sql(s, s + strlen(s), 1, 0);
+}
+
+/*
+ * Mask, in place, the passwords found in the context of an error. The SQL is
+ * there surrounded by double quotes that are not escaped, for example
+ *   SQL statement "CREATE ROLE x PASSWORD 'secret'"
+ * so the text can not be read as SQL (issue #109). Mask the value found after
+ * each PASSWORD keyword, wherever it is.
+ */
+static void
+mask_context(char *s)
+{
+	char	   *end;
+	char	   *p;
+
+	if (!query_has_password(s))
+		return;
+
+	end = s + strlen(s);
+	for (p = s; end - p > 8; p++)
+	{
+		char	   *v = p + 8;
+		char	   *start = p;
+		char	   *limit;
+		char	   *lit;
+		char	   *quote;
+		int			nquotes = 0;
+
+		if (pg_strncasecmp(p, "password", 8) != 0)
+			continue;
+		/* look for the whole word */
+		if (p - s >= 3 && pg_strncasecmp(p - 3, "ssl", 3) == 0)
+			start = p - 3;
+		if ((start > s && (start[-1] == '_' || isalnum((unsigned char) start[-1])
+						   || IS_HIGHBIT_SET(start[-1])))
+			|| *v == '_' || isalnum((unsigned char) *v) || IS_HIGHBIT_SET(*v))
+			continue;
+		if (*v == '"')
+			v++;
+
+		/*
+		 * Limit the distance between the keyword and its value, a text full of
+		 * keywords and comments would take a quadratic time.
+		 */
+		limit = (end - v > MASK_CONTEXT_WINDOW) ? v + MASK_CONTEXT_WINDOW : end;
+		lit = password_value_start(v, limit);
+		if (lit >= limit)
+			continue;
+
+		/* in an escape string constant: PASSWORD \'secret\' */
+		quote = lit;
+		if (*quote == 'E' || *quote == 'e')
+			quote++;
+		else if ((*quote == 'U' || *quote == 'u') && quote[1] == '&')
+			quote += 2;
+		if (*quote == '\\')
+		{
+			while (quote < end && *quote != '\n')
+				*quote++ = '.';
+			p = quote - 1;
+			continue;
+		}
+
+		/*
+		 * The statement can itself be in a string constant, where the quotes
+		 * are doubled at each level: a value starts with 1, 2, 4... quotes,
+		 * more if the password itself starts with a quote.
+		 */
+		while (quote[nquotes] == '\'')
+			nquotes++;
+
+		p = mask_password_value(lit, end,
+								(nquotes > 0) ? (nquotes & -nquotes) : 1, 0) - 1;
+	}
+}
+
+/* Case-insensitive search of a call to pg_check_password(). */
+static bool
+calls_check_password(const char *s)
+{
+	if (s == NULL)
+		return false;
+	for (; *s; s++)
+	{
+		if (pg_strncasecmp(s, "pg_check_password", 17) == 0)
+			return true;
+	}
+	return false;
+}
+
+/* Mask, in place, all the string literals found in 's'. */
+static void
+mask_literals(char *s)
+{
+	char	   *end;
+
+	if (s == NULL)
+		return;
+
+	end = s + strlen(s);
+	while (s < end)
+	{
+		if (*s == '\'')
+			s = lex_string(s, end, 1, false, true, 0);
+		else
+			s++;
 	}
 }
 
@@ -4533,27 +6466,64 @@ fix_log(ErrorData *edata)
 		 * log level: log_statement / log_min_duration_statement emit at LOG,
 		 * policy violations and other failures at ERROR.
 		 */
+		/*
+		 * The values of the bind parameters are logged in the detail or the
+		 * context ("Parameters: $1 = '...'"), without the word password.
+		 */
+		if (calls_check_password(edata->message) ||
+			calls_check_password(debug_query_string))
+		{
+			mask_literals(edata->detail);
+			mask_literals(edata->detail_log);
+			mask_literals(edata->context);
+		}
+
 		if (query_has_password(edata->message))
 			mask_passwords(edata->message);
 		if (query_has_password(edata->detail))
 			mask_passwords(edata->detail);
 		if (query_has_password(edata->detail_log))
 			mask_passwords(edata->detail_log);
-		if (query_has_password(edata->context))
-			mask_passwords(edata->context);
+		if (calls_check_password(edata->context))
+			mask_literals(edata->context);
+		mask_context(edata->context);
 		if (query_has_password(edata->internalquery))
 			mask_passwords(edata->internalquery);
 
 		/*
 		 * The "STATEMENT: ..." line attached to an error is printed by
 		 * send_message_to_server_log() straight from debug_query_string, not
-		 * from edata, so mask it there too. The cast is safe: masking is
-		 * length-preserving and the backend resets this buffer to the next
-		 * statement's text on the following command.
+		 * from edata, so it must be masked too. The query text itself cannot
+		 * be modified: a message can be logged before the statement is parsed
+		 * (the DEBUG2 "parse" message of the extended query protocol, the
+		 * DEBUG5 transaction state messages) and the password would then be
+		 * stored as dots. Make debug_query_string point to a masked copy
+		 * instead. The copy lives in MessageContext, the backend clears
+		 * debug_query_string before that context is reset. When the copy
+		 * cannot be allocated the statement is not printed at all.
 		 */
 		if (debug_query_string != NULL &&
 			query_has_password(debug_query_string))
-			mask_passwords((char *) debug_query_string);
+		{
+			char	   *masked = NULL;
+
+			if (MessageContext != NULL && CritSectionCount == 0)
+				masked = MemoryContextAllocExtended(MessageContext,
+													strlen(debug_query_string) + 1,
+													MCXT_ALLOC_NO_OOM);
+			if (masked == NULL)
+				edata->hide_stmt = true;
+			else
+			{
+				strcpy(masked, debug_query_string);
+				mask_passwords(masked);
+				/* nothing to hide, or the text is already a masked copy */
+				if (strcmp(masked, debug_query_string) == 0)
+					pfree(masked);
+				else
+					debug_query_string = masked;
+			}
+		}
 	}
 
 	/* Continue chain to previous hook */
@@ -4569,16 +6539,22 @@ credcheck_max_auth_failure(Port *port, int status)
 	if (status != STATUS_OK)
 		pg_usleep(1000L * auth_delay_milliseconds);
 
-	/* get out if the user is whitelisted for auth failure */
-	if (is_in_whitelist(port->user_name, max_auth_whitelist))
-	{
-		if (prev_ClientAuthentication)
-			prev_ClientAuthentication(port, status);
-		return;
-	}
+	/*
+	 * Refuse a successfully authenticated login outside the allowed days and
+	 * hours. This is done before the max_auth_failure processing so that a
+	 * refused login neither resets nor increments the failure counter, and
+	 * is not recorded in lastlog. Failed authentications are left alone: the
+	 * client must not learn anything about the policy before authenticating.
+	 */
+	if (status == STATUS_OK)
+		check_login_time(port);
 
-	/* check for max auth failure */
-	if (fail_max > 0 && status != STATUS_EOF)
+	/*
+	 * check for max auth failure, unless the user is whitelisted for it. The
+	 * whitelist does not exempt the user from the lastlog history below.
+	 */
+	if (fail_max > 0 && status != STATUS_EOF &&
+		!is_in_whitelist(port->user_name, max_auth_whitelist))
 	{
 		Oid userOid =  get_role_oid(port->user_name, true);
 
@@ -4729,6 +6705,26 @@ remove_auth_failure(const char *username, Oid userid)
 	LWLockRelease(pgaf->lock);
 }
 
+#if PG_VERSION_NUM >= 120000
+/*
+ * Remove a dropped role from the auth failure cache, whatever the settings are.
+ * Called once the transaction is committed: must not raise an error.
+ */
+static void
+pgaf_forget_role(Oid roleid)
+{
+	pgafHashKey key;
+
+	if (!pgaf || !pgaf_hash || !OidIsValid(roleid))
+		return;
+
+	key.roleid = roleid;
+	LWLockAcquire(pgaf->lock, LW_EXCLUSIVE);
+	hash_search(pgaf_hash, &key, HASH_REMOVE, NULL);
+	LWLockRelease(pgaf->lock);
+}
+#endif
+
 PG_FUNCTION_INFO_V1(credcheck_record_auth_failure);
 
 /*
@@ -4747,10 +6743,11 @@ PG_FUNCTION_INFO_V1(credcheck_record_auth_failure);
  * single max_auth_failure setting governs both direct and pooled connections.
  *
  * Returns the new failure count for the role, or 0 when the feature is disabled,
- * the role is whitelisted, or the role does not exist. It is privileged (only a
- * superuser may call it) so that an unprivileged user cannot ban other roles;
- * the operator additionally REVOKEs it from PUBLIC and GRANTs EXECUTE to the
- * trusted reporting role only.
+ * the role is whitelisted, or the role does not exist. It can ban any role, so
+ * the extension scripts REVOKE it from PUBLIC: access is controlled by the
+ * EXECUTE privilege, which the operator GRANTs to the trusted reporting role
+ * only (e.g. the fail2ban database user), so that reporter does not need to be
+ * a superuser.
  */
 Datum
 credcheck_record_auth_failure(PG_FUNCTION_ARGS)
@@ -4764,9 +6761,6 @@ credcheck_record_auth_failure(PG_FUNCTION_ARGS)
 #ifdef GP_VERSION_NUM
 	check_coordinator("credcheck_record_auth_failure");
 #endif
-
-	if (!superuser())
-		ereport(ERROR, (errmsg("only superuser can record authentication failures")));
 
 	username = NameStr(*(PG_GETARG_NAME(0)));
 
@@ -4810,6 +6804,13 @@ credcheck_record_auth_failure(PG_FUNCTION_ARGS)
 
 	LWLockRelease(pgaf->lock);
 
+	/*
+	 * The cache is full (credcheck.auth_failure_cache_size): the failure was
+	 * not recorded, so do not report a count the ban logic will never see.
+	 */
+	if (entry == NULL)
+		PG_RETURN_INT32(0);
+
 	PG_RETURN_INT32((int) fail_cnt);
 }
 
@@ -4841,8 +6842,24 @@ credcheck_is_banned(PG_FUNCTION_ARGS)
 	if (fail_max == 0 || !pgaf || !pgaf_hash)
 		PG_RETURN_BOOL(false);
 
+	/*
+	 * Mirror credcheck_max_auth_failure(): a whitelisted role is never
+	 * rejected by the hook, even if it still has a failure entry recorded
+	 * before it was whitelisted, so it must not be refused at the pooler edge.
+	 */
+	if (is_in_whitelist(username, max_auth_whitelist))
+		PG_RETURN_BOOL(false);
+
 	userid = get_role_oid(username, true);
 	if (userid == InvalidOid)
+		PG_RETURN_BOOL(false);
+
+	/*
+	 * Mirror credcheck_max_auth_failure(): with credcheck.reset_superuser the
+	 * hook lifts the ban of the bootstrap superuser at its next login, so the
+	 * pooler must let that login through instead of refusing it.
+	 */
+	if (reset_superuser && userid == BOOTSTRAP_SUPERUSERID)
 		PG_RETURN_BOOL(false);
 
 	key.roleid = userid;
@@ -4875,6 +6892,7 @@ pg_banned_role_reset(PG_FUNCTION_ARGS)
 	int	 num_removed = 0;
 	HASH_SEQ_STATUS hash_seq;
 	pgafEntry  *entry;
+	Oid			roleid = InvalidOid;
 
 #ifdef GP_VERSION_NUM
 	check_coordinator("pg_banned_role_reset");
@@ -4894,6 +6912,10 @@ pg_banned_role_reset(PG_FUNCTION_ARGS)
 	else
 		username = NULL;
 
+	/* the catalogs must not be read while the lock is held */
+	if (username != NULL)
+		roleid = get_role_oid(username, true);
+
 	/* Lookup the hash table entry with exclusive lock. */
 	LWLockAcquire(pgaf->lock, LW_EXCLUSIVE);
 
@@ -4902,7 +6924,7 @@ pg_banned_role_reset(PG_FUNCTION_ARGS)
 	/* Sequential scan of the hash table to find the entries to remove */
 	while ((entry = hash_seq_search(&hash_seq)) != NULL)
 	{
-		if (username == NULL || (entry->key.roleid == get_role_oid(username, true)))
+		if (username == NULL || entry->key.roleid == roleid)
 		{
 			hash_search(pgaf_hash, &entry->key, HASH_REMOVE, NULL);
 			num_removed++;
@@ -5008,6 +7030,32 @@ pg_banned_role_internal(FunctionCallInfo fcinfo)
 	LWLockRelease(pgaf->lock);
 }
 
+/*
+ * Is the plan the one of the statement sent by the client? With the extended
+ * protocol debug_query_string is a copy of the source text, and fix_log() may
+ * have replaced it by a copy with the passwords masked.
+ */
+static bool
+is_client_query(const char *source)
+{
+	char	   *masked;
+	bool		same;
+
+	if (source == NULL || debug_query_string == NULL)
+		return false;
+	if (source == debug_query_string || strcmp(source, debug_query_string) == 0)
+		return true;
+	if (strlen(source) != strlen(debug_query_string) || !query_has_password(source))
+		return false;
+
+	masked = pstrdup(source);
+	mask_passwords(masked);
+	same = (strcmp(masked, debug_query_string) == 0);
+	pfree(masked);
+
+	return same;
+}
+
 static void
 cc_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
@@ -5034,9 +7082,15 @@ cc_ExecutorStart(QueryDesc *queryDesc, int eflags)
 		}
 	}
 
-	/* Remember the last executed query for the lastlog view. */
-	if (queryDesc->sourceText != NULL)
-		lastlog_track_last_query(queryDesc->sourceText);
+	/*
+	 * Remember the last executed query for the lastlog view: only a statement
+	 * sent by the client, not those executed by a function through SPI.
+	 */
+	if (lastlog_enabled && lastlog_track_query && ll_utility_depth == 0
+		&& is_client_query(queryDesc->sourceText))
+		lastlog_track_last_query(queryDesc->sourceText,
+								 queryDesc->plannedstmt->stmt_location,
+								 queryDesc->plannedstmt->stmt_len);
 
 	/* Continue the normal behavior */
 	if (prev_ExecutorStart)
@@ -5045,6 +7099,77 @@ cc_ExecutorStart(QueryDesc *queryDesc, int eflags)
 		standard_ExecutorStart(queryDesc, eflags);
 
 	elog(DEBUG1, "End of cc_ExecutorStart()");
+}
+
+/*
+ * The function call sub-protocol (fastpath, PQfn() in libpq) executes a
+ * function without going through ProcessUtility or ExecutorStart, and without
+ * query string. Block it too when a password change is forced, otherwise any
+ * function that can read data could be called.
+ *
+ * There is no hook for the message itself but the server reports the execution
+ * of the function here. The call is recognized by the absence of query string
+ * and of error context: the functions executed by a login event trigger, which
+ * have no query string either and must be allowed, are called from a PL or SPI
+ * that has set an error context.
+ */
+static void
+cc_object_access(ObjectAccessType access, Oid classId, Oid objectId,
+				 int subId, void *arg)
+{
+	if (prev_object_access_hook)
+		prev_object_access_hook(access, classId, objectId, subId, arg);
+
+	if (access == OAT_FUNCTION_EXECUTE && force_change_password
+		&& MyProcPort != NULL && NOT_IN_PARALLEL_WORKER
+		&& debug_query_string == NULL && error_context_stack == NULL
+		&& !is_in_whitelist(MyProcPort->user_name, username_whitelist))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg(gettext_noop("you must change your password first."))));
+}
+
+/*
+ * Lift the forced password change of the session when the transaction that
+ * changed the password commits. Done through the GUC machinery in the
+ * pre-commit phase, so that the flag comes back if the commit fails.
+ */
+static void
+fc_xact_callback(XactEvent event, void *arg)
+{
+	switch (event)
+	{
+		case XACT_EVENT_PRE_COMMIT:
+			if (fc_lift_nestlevel > 0)
+				(void) set_config_option("credcheck_internal.force_change_password",
+										 "off", PGC_SUSET, PGC_S_SESSION,
+										 GUC_ACTION_SET, true, 0, false);
+			fc_lift_nestlevel = 0;
+			break;
+		case XACT_EVENT_PARALLEL_PRE_COMMIT:
+		case XACT_EVENT_PRE_PREPARE:
+			break;
+		default:
+			/* commit, abort or prepare done */
+			fc_lift_nestlevel = 0;
+			break;
+	}
+}
+
+/* Follow the subtransaction that has done the forced password change. */
+static void
+fc_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+					SubTransactionId parentSubid, void *arg)
+{
+	int			level = GetCurrentTransactionNestLevel();
+
+	if (fc_lift_nestlevel < level)
+		return;
+
+	if (event == SUBXACT_EVENT_COMMIT_SUB)
+		fc_lift_nestlevel = level - 1;
+	else if (event == SUBXACT_EVENT_ABORT_SUB)
+		fc_lift_nestlevel = 0;
 }
 
 static void

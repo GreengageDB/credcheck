@@ -52,6 +52,7 @@ LANGUAGE C VOLATILE EXECUTE ON MASTER;
 CREATE VIEW pg_lastlog AS
   SELECT * FROM credcheck_lastlog();
 
+
 REVOKE ALL ON FUNCTION credcheck_lastlog() FROM PUBLIC;
 REVOKE ALL ON pg_lastlog FROM PUBLIC;
 -- Greengage: pg_read_all_stats appeared in Postgres 10. The function is
@@ -74,3 +75,7 @@ DO $$ BEGIN
         GRANT SELECT ON pg_password_history TO pg_read_all_stats;
     END IF;
 END; $$;
+
+REVOKE ALL ON FUNCTION pg_banned_role() FROM PUBLIC;
+REVOKE ALL ON pg_banned_role FROM PUBLIC;
+GRANT SELECT ON pg_banned_role TO pg_read_all_stats;

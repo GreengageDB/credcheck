@@ -7,3 +7,8 @@
 -- coordinator only, the 4.6.0 installation script didn't mark these functions
 ALTER FUNCTION pg_password_history() EXECUTE ON MASTER;
 ALTER FUNCTION pg_banned_role() EXECUTE ON MASTER;
+
+REVOKE ALL ON FUNCTION pg_banned_role() FROM PUBLIC;
+REVOKE ALL ON pg_banned_role FROM PUBLIC;
+GRANT SELECT ON pg_banned_role TO pg_read_all_stats;
+

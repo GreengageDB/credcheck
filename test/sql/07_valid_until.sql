@@ -36,6 +36,8 @@ DROP USER aaa;
 CREATE USER aaa PASSWORD 'DummY' VALID UNTIL '2050-01-01 00:00:00';
 -- fail, the VALID UNTIL clause does not respect the delay
 ALTER USER aaa PASSWORD 'DummY2' VALID UNTIL '2022-01-01 00:00:00';
+-- fail, the parameter takes a single value
+SET credcheck.password_valid_max TO 180, 360;
 SET credcheck.password_valid_max TO 180;
 -- fail, the VALID UNTIL clause can not exceed a maximum of 180 days
 ALTER USER aaa PASSWORD 'DummY2' VALID UNTIL '2050-01-01 00:00:00';
@@ -149,3 +151,85 @@ CREATE USER remi PASSWORD 'DummY1' VALID UNTIL '2020-01-01';
 SET credcheck.password_valid_min TO DEFAULT;
 SET credcheck.password_valid_until TO DEFAULT;
 SET credcheck.password_valid_max TO DEFAULT;
+
+--
+-- issue #96: roles listed in credcheck.whitelist_password_valid are exempted
+-- from the VALID UNTIL policy (password_valid_until, password_valid_min and
+-- password_valid_max) but all other password checks still apply.
+--
+SET credcheck.password_valid_until TO 30;
+SET credcheck.password_valid_min TO 5;
+SET credcheck.password_valid_max TO 90;
+SET credcheck.password_min_length TO 8;
+SET credcheck.whitelist_password_valid TO 'appuser, "Batch_User"';
+-- success: no VALID UNTIL is injected for a whitelisted role
+CREATE USER appuser PASSWORD 'AppPass123';
+SELECT rolname, rolvaliduntil IS NULL AS no_expiry FROM pg_roles WHERE rolname='appuser';
+-- success: password change keeps the role without expiration
+ALTER USER appuser PASSWORD 'AppPass456';
+SELECT rolname, rolvaliduntil IS NULL AS no_expiry FROM pg_roles WHERE rolname='appuser';
+-- success: VALID UNTIL 'infinity' and dates beyond password_valid_max are accepted
+ALTER USER appuser VALID UNTIL 'infinity';
+SELECT rolname, rolvaliduntil = 'infinity' AS infinite FROM pg_roles WHERE rolname='appuser';
+ALTER USER appuser PASSWORD 'AppPass789' VALID UNTIL '2999-01-01';
+-- fail: the password complexity rules are still enforced
+ALTER USER appuser PASSWORD 'short';
+DROP USER appuser;
+CREATE USER appuser PASSWORD 'short';
+CREATE USER appuser PASSWORD 'AppPass123' VALID UNTIL 'infinity';
+SELECT rolname, rolvaliduntil = 'infinity' AS infinite FROM pg_roles WHERE rolname='appuser';
+DROP USER appuser;
+-- quoted identifiers in the list are case sensitive
+CREATE USER "Batch_User" PASSWORD 'BatchPass1';
+SELECT rolname, rolvaliduntil IS NULL AS no_expiry FROM pg_roles WHERE rolname='Batch_User';
+DROP USER "Batch_User";
+-- a role not in the list still gets the VALID UNTIL policy
+CREATE USER otheruser PASSWORD 'OtherPass1';
+SELECT rolname, rolvaliduntil between now() + '4 days'::interval and now() + '6 days'::interval AS min_window FROM pg_roles WHERE rolname='otheruser';
+ALTER USER otheruser VALID UNTIL 'infinity';
+ALTER USER otheruser PASSWORD 'OtherPass2' VALID UNTIL '2999-01-01';
+DROP USER otheruser;
+-- the setting can only be changed by a superuser
+CREATE USER low_priv;
+SET ROLE low_priv;
+SET credcheck.whitelist_password_valid TO 'low_priv';
+RESET ROLE;
+DROP ROLE low_priv;
+RESET credcheck.whitelist_password_valid;
+SET credcheck.password_min_length TO DEFAULT;
+SET credcheck.password_valid_min TO DEFAULT;
+SET credcheck.password_valid_until TO DEFAULT;
+SET credcheck.password_valid_max TO DEFAULT;
+-- A statement run from a cached plan must not be modified: the backend
+-- crashed at the second execution (issue #103).
+SET credcheck.password_valid_until = 30;
+CREATE USER cached_plan PASSWORD 'CachedPass1';
+CREATE FUNCTION change_cached_plan() RETURNS void LANGUAGE plpgsql AS
+$$ BEGIN ALTER USER cached_plan PASSWORD 'CachedPass2'; END $$;
+SELECT change_cached_plan();
+SELECT change_cached_plan();
+SELECT change_cached_plan();
+DO $$ BEGIN FOR i IN 1..3 LOOP
+  CREATE USER cached_plan2 PASSWORD 'CachedPass3';
+  DROP USER cached_plan2;
+END LOOP; END $$;
+SELECT rolname, rolvaliduntil between now() + '29 days'::interval and now() + '32 days'::interval AS valid_window FROM pg_roles WHERE rolname='cached_plan';
+DROP FUNCTION change_cached_plan();
+DROP USER cached_plan;
+SET credcheck.password_valid_until TO DEFAULT;
+
+-- An ALTER ROLE that does not change the password must not make an expired
+-- password valid again.
+CREATE USER expired PASSWORD 'Exp1redPass' VALID UNTIL '2020-01-01';
+CREATE ROLE expired_group;
+SET credcheck.password_valid_until TO 30;
+ALTER USER expired CONNECTION LIMIT 5;
+ALTER USER expired PASSWORD NULL;
+ALTER GROUP expired_group ADD USER expired;
+SELECT rolname, rolvaliduntil < now() AS still_expired, rolvaliduntil IS NULL AS no_expiry
+  FROM pg_roles WHERE rolname IN ('expired', 'expired_group') ORDER BY rolname;
+ALTER USER expired PASSWORD 'Exp1redPass2';
+SELECT rolname, rolvaliduntil > now() AS renewed FROM pg_roles WHERE rolname = 'expired';
+SET credcheck.password_valid_until TO DEFAULT;
+DROP USER expired;
+DROP ROLE expired_group;

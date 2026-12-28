@@ -7,11 +7,14 @@
 	- [Password reuse policy](#password-reuse-policy)
 	- [Authentication failure ban](#authentication-failure-ban)
 	- [Authentication delay](#authentication-delay)
+    - [Login time restrictions](#login-time-restrictions)
 	- [Force password change](#force-password-change)
 	- [Prohibit password changes](#disallow-password-change)
+    - [Password masking in logs](#password-masking-in-logs)
 	- [Warning before password expire](#warning-before-password-expire)
+	- [Password masking in logs](#password-masking-in-logs)
 	- [Last login information](#last-login-information)
-    - [Using max_auth_failure with PgBouncer](#using-max-auth-failure-with-pgpouncer)
+    - [Using max_auth_failure with PgBouncer](#using-max-auth-failure-with-pgbouncer)
 	- [Examples](#examples)
 	- [Limitations](#limitations)
 	- [Greengage](#greengage)
@@ -30,6 +33,7 @@ The `credcheck` PostgreSQL extension provides few general credential checks, whi
 - enforce use of an expiration date with a minimum of day for a password
 - define a password reuse policy
 - define the number of authentication failure allowed before a user is banned
+- deny logins during some hours of the day or on some days of the week
 - force users to change their password after first login
 - throw a warning N days before when the password user is about to expire
 
@@ -103,11 +107,31 @@ Please find the below list of general checks, which we can enforce on credential
 | password_valid_warning | password | throw a warning N days before the password expires | 0 (disabled) |  |  |
 | password_change_first_login | password | force the user to change his password at first login | false (disabled) |  |  |
 
+Lengths and counts are expressed in characters of the database encoding, so
+a multibyte character such as `ф` or `é` in a UTF8 database counts as one
+character for the length and repeat rules. For the character class rules, a
+multibyte letter is an uppercase or lowercase character when the case mapping
+of the database collation changes it (as `upper()` and `lower()` do), and any
+other multibyte character counts as one special character; digits are the
+ASCII digits only. The `*_ignore_case` settings lowercase following the
+database collation too.
+
 There is also the `credcheck.whitelist` GUC that can be used to set a comma separated list of username to exclude from the password policy check. For example:
 ```
 credcheck.whitelist = 'admin,supuser'
 ```
 will disable any credcheck policy for password change of users named `admin` or `supuser`.
+
+In all `credcheck.whitelist*` settings the names are read like SQL identifiers:
+they are converted to lower case unless they are double quoted. The role
+`"MyApp"` must be written `credcheck.whitelist = '"MyApp"'`.
+
+To only exempt some roles from the password expiration policy while still
+enforcing the other password checks (length, special characters, reuse, ...),
+use the `credcheck.whitelist_password_valid` GUC instead, see below.
+
+The policy also applies to the statements executed by the background workers
+that run the SQL of a user, for example with `pg_cron` or `pg_dbms_job`.
 
 To disable password policy checks for changes done by a superuser, enable GUC `credcheck.superuser_nocheck`.
 
@@ -127,13 +151,17 @@ SIGTERM; an unclean previous shutdown is detected at startup and recorded as
 a crash record. Live sessions are kept in anonymous shared memory and finalized
 into the ring at backend exit.
 
-Number of records kept in the lastlog history ring is 1024, it should be upper
-than max_connections.
+Number of records kept in the lastlog history ring is 1024 by default, it can be
+changed with `credcheck.lastlog_max` and should be upper than max_connections.
+The records are kept when `credcheck.lastlog_max` or `credcheck.lastlog_query_size`
+is changed; if the new size is too small the oldest ones are removed.
 
 New GUCs:
 credcheck.lastlog_query_size, credcheck.lastlog_track_query,
 
-A view `pg_lastlog` over `check_lastlog()` allows to look at the history.
+A view `pg_lastlog` over `credcheck_lastlog()` allows to look at the history. It
+is visible by the superusers and the members of `pg_read_all_stats`, who can
+also see the last query of all users when `credcheck.lastlog_track_query` is on.
 
 ```
 contrib_regression=# select * from pg_lastlog;
@@ -151,33 +179,42 @@ contrib_regression=# select * from pg_lastlog;
 ```
 
 It is also possible to store the last query executed by the user by enabling
-`credcheck.lastlog_track_query`. The query is truncated by default at 1024 bytes
-but this size can be increased using `credcheck.lastlog_query_size`. When it is
-set to 0, no query is stored, whatever `credcheck.lastlog_track_query` is.
+`credcheck.lastlog_track_query`. This is the last statement sent by the client,
+utility statements included: when a query string holds several statements
+only the one being executed is kept, and statements executed by a function
+are not recorded. Passwords are masked as in the server log (see
+[Password masking in logs](#password-masking-in-logs)). The query is truncated
+by default at 1024 bytes but this size can be increased using
+`credcheck.lastlog_query_size`. When it is set to 0, no query is stored,
+whatever `credcheck.lastlog_track_query` is.
 
-### [Using max_auth_failure with PgBouncer](#using-max-auth-failure-with-pgpouncer)
+### [Using max_auth_failure with PgBouncer](#using-max-auth-failure-with-pgbouncer)
 
 #### Why the counter is bypassed
 
-credcheck counts authentication failures only fires for connections that reach
+credcheck counts authentication failures only for connections that reach
 PostgreSQL. With `auth_query` (or a userlist), PgBouncer fetches the password
 hash and **verifies the password itself**; a wrong password fails inside
 PgBouncer and no client connection is ever attempted against PostgreSQL. The
 hook never fires, so nothing is counted and no ban is set. This cannot be
 intercepted from inside PostgreSQL — the failure happens in another process.
 
-The patch adds an integration surface so the PgBouncer edge can feed failures
-into credcheck's own ban state (one `credcheck.max_auth_failure` threshold
-governs both direct and pooled connections) and enforce bans through
-`auth_query`.
+credcheck provides two functions so the PgBouncer edge can feed failures into
+credcheck's own ban state (one `credcheck.max_auth_failure` threshold governs
+both direct and pooled connections) and enforce bans through `auth_query`.
 
 #### SQL functions
 
 - `credcheck_record_auth_failure(username name) returns int`
   Report one failure; credcheck applies `credcheck.max_auth_failure` and bans at
-  the threshold. Returns the new count. Superuser-only, REVOKEd from PUBLIC.
+  the threshold. Returns the new count, or 0 when nothing was recorded (feature
+  disabled, role whitelisted or unknown, cache full). REVOKEd from PUBLIC: GRANT
+  EXECUTE to the reporting role only, it does not need to be a superuser.
 - `credcheck_is_banned(username name) returns bool`
-  True once the role is banned. Read-only; grant to the auth_query role.
+  True once the role is banned. Follows the same rules as a direct connection:
+  roles in `credcheck.whitelist_auth_failure` are never banned, and with
+  `credcheck.reset_superuser` the bootstrap superuser is not reported as banned.
+  Read-only, REVOKEd from PUBLIC.
 
 Existing `pg_banned_role` (view) and `pg_banned_role_reset(name)` are reused for
 inspection and unban.
@@ -190,17 +227,24 @@ Make the auth_query function refuse a banned role so PgBouncer denies it:
 -- owned by a role allowed to read pg_authid (SECURITY DEFINER)
 CREATE FUNCTION public.pgbouncer_auth(i_user text)
 RETURNS TABLE(uname text, phash text)
-LANGUAGE sql SECURITY DEFINER AS $$
+LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
   SELECT rolname::text, rolpassword::text
   FROM pg_authid
   WHERE rolname = i_user
     AND rolcanlogin
-    AND NOT credcheck_is_banned(i_user::name)
+    AND NOT public.credcheck_is_banned(i_user::name)
 $$;
 REVOKE ALL ON FUNCTION public.pgbouncer_auth(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.pgbouncer_auth(text) TO <pgbouncer_auth_user>;
-GRANT EXECUTE ON FUNCTION credcheck_is_banned(name)   TO <pgbouncer_auth_user>;
 ```
+
+Replace `public.credcheck_is_banned` if credcheck is installed in another schema.
+
+Because `pgbouncer_auth()` is SECURITY DEFINER, `credcheck_is_banned()` is
+executed with the privileges of the function owner: if the owner is not a
+superuser, `GRANT EXECUTE ON FUNCTION credcheck_is_banned(name)` to the owner,
+not to `<pgbouncer_auth_user>`.
 
 pgbouncer.ini:
 ```
@@ -223,26 +267,38 @@ failregex = login failed: .*"?<F-USER>[^"@ ]+</F-USER>"?@<HOST>
             password authentication failed for user "?<F-USER>[^"]+</F-USER>"?
 ```
 
-Action — report each failure to credcheck (injection-safe via psql `:'u'`):
+Action — report each failure to credcheck. The query must be sent on the standard
+input of psql: variables like `:'u'` are not replaced with the option `-c`.
 ```
 # /etc/fail2ban/action.d/credcheck-report.conf
 [Definition]
-actionban = psql "host=PGHOST port=5432 user=f2b_reporter dbname=postgres" \
-              -X -q -v ON_ERROR_STOP=1 \
-              -c "SELECT credcheck_record_auth_failure(:'u')" -v u="<F-USER>"
-actionunban = psql "host=PGHOST port=5432 user=f2b_reporter dbname=postgres" \
-              -X -q -c "SELECT pg_banned_role_reset(:'u')" -v u="<F-USER>"
+actionban = echo "SELECT credcheck_record_auth_failure(:'u')" | \
+              psql "host=PGHOST port=5432 user=f2b_reporter dbname=postgres" \
+              -X -q -v ON_ERROR_STOP=1 -v u="<F-USER>"
+actionunban =
 ```
 
-Grant the reporter role:
+Leave `actionunban` empty: credcheck owns both the threshold and the ban. An
+unban action calling `pg_banned_role_reset()` would clear the role's failure
+counter each time fail2ban's `bantime` expires, so the counter could never reach
+`credcheck.max_auth_failure` unless all failures happen within one `bantime`.
+Unban roles with `pg_banned_role_reset()` as described above.
+
+Grant the reporter role (in the database where credcheck is installed):
 ```sql
-GRANT EXECUTE ON FUNCTION credcheck_record_auth_failure(name) TO f2b_reporter; -- superuser-only fn
+CREATE ROLE f2b_reporter LOGIN PASSWORD '...';
+GRANT EXECUTE ON FUNCTION credcheck_record_auth_failure(name) TO f2b_reporter;
 ```
-(record_auth_failure enforces superuser() internally; run the reporter as a
-superuser, or wrap it in a SECURITY DEFINER function you own and grant that.)
 
-Set fail2ban `maxretry = 1` so every failure is forwarded and credcheck owns the
-threshold via `credcheck.max_auth_failure`.
+In the jail, set `maxretry = 1` so every failure is forwarded and credcheck owns
+the threshold via `credcheck.max_auth_failure`, and keep `bantime` short (a few
+seconds): while an address is banned, fail2ban does not run the ban action again
+for new failures from it, so those failures would not be reported.
+
+Limitation: a successful login through PgBouncer does not reach PostgreSQL
+either, so it does not reset the failure counter as a direct successful login
+does; failures reported for a role accumulate until it is banned or reset with
+`pg_banned_role_reset()`.
 
 ### [Examples](#examples)
 
@@ -418,6 +474,34 @@ postgres=# ALTER USER remi PASSWORD 'ChosenPass1';
 When `credcheck.password_valid_min` is left to 0 (the default), `CREATE ROLE`
 keeps using `credcheck.password_valid_until` exactly as before.
 
+Some roles, typically application or service accounts, must have a password
+that never expires while still being subject to the password complexity rules.
+The `credcheck.whitelist_password_valid` setting (comma separated list of role
+names, superuser only) exempts the listed roles from the whole VALID UNTIL
+policy (`credcheck.password_valid_until`, `credcheck.password_valid_min` and
+`credcheck.password_valid_max`): no VALID UNTIL clause is added automatically
+and any VALID UNTIL value, `'infinity'` included, is accepted in `CREATE ROLE`
+and `ALTER ROLE`. All other credcheck checks still apply to these roles.
+```
+postgres=# SET credcheck.password_valid_until = 30;
+postgres=# SET credcheck.password_valid_max = 180;
+postgres=# SET credcheck.password_min_length = 12;
+postgres=# SET credcheck.whitelist_password_valid = 'appuser';
+
+-- no expiration date is set for appuser
+postgres=# CREATE USER appuser PASSWORD 'AppPassword123';
+CREATE ROLE
+
+postgres=# ALTER USER appuser VALID UNTIL 'infinity';
+ALTER ROLE
+
+-- but the password policy is still enforced
+postgres=# ALTER USER appuser PASSWORD 'short';
+ERROR:  password length should match the configured credcheck.password_min_length (12)
+```
+Adding a role to this list does not modify an expiration date already stored
+for that role; use `ALTER ROLE ... VALID UNTIL 'infinity'` to clear it.
+
 If you have enabled the use of cracklib to check the easiness of a password
 you could have this kind of messages:
 ```
@@ -434,9 +518,30 @@ But one thing was missing, there was no password reuse policy enforcement. That 
 
 The credcheck extension adds the "Password Reuse Policy" in release 1.0. To used this feature, the credcheck extension MUST be added to `shared_preload_libraries` configuration option.
 
-All users passwords are historicized in shared memory together with the timestamps of when these passwords were set. The passwords history is saved into a file named `$PGDATA/pg_password_history` to be reloaded in shared memory at startup. This file must be part of your backups if you don't want to loose the password history, hopefully pg_basebackup will take care of it. Starting from PostgreSQL 15, the password history is also replication-aware: a custom WAL resource manager ships every mutation (add, remove, rename, reset, timestamp update) to standbys through the usual WAL streaming, so the history stays consistent across a primary/replica setup and survives a failover. Passwords are stored and compared as sha256 hashes, never in plain text.
+All users passwords are historicized in shared memory together with the timestamps of when these passwords were set. The passwords history is saved into a file named `$PGDATA/pg_password_history` to be reloaded in shared memory at startup. This file must be part of your backups if you don't want to loose the password history, hopefully pg_basebackup will take care of it. Starting from PostgreSQL 15, the password history is also replication-aware: a custom WAL resource manager ships every mutation (add, remove, rename, reset, timestamp update) to standbys through the usual WAL streaming, so the history stays consistent across a primary/replica setup and survives a failover. Passwords are stored and compared as sha256 hashes, never in plain text. From PostgreSQL 14, the hash is an HMAC-SHA256 salted with the OID of the role, so the same password gives a different hash for each role and the history still applies after `ALTER ROLE ... RENAME`. Up to credcheck 6.0 the salt was the role name: such entries are still checked until they leave the history, but they no longer match once the role has been renamed. Before PostgreSQL 14 the hash is not salted.
 
-The password history size is set to 65535 records by default and can be adjusted using the `credcheck.history_max_size` configuration directive. Change of this GUC require a PostgreSQL restart. One record in the history takes 144 bytes, so the default is to allocate around 10 MB of additional shared memory for the password history.
+The password history follows the transactions. The changes made by `CREATE ROLE`,
+`ALTER ROLE ... PASSWORD`, `ALTER ROLE ... RENAME` and `DROP ROLE` are only
+applied to the history, and written to the WAL, when the transaction commits:
+
+* a rolled back transaction, a `ROLLBACK TO SAVEPOINT` or a PL/pgSQL exception
+  block leaves no trace in the history, old entries are not removed either;
+* until the commit, the changes are only visible to the transaction that made
+  them: its own password checks take them into account (setting the same new
+  password twice is rejected, `DROP ROLE` then `CREATE ROLE` of the same name
+  starts a new history) but the `pg_password_history` view shows the committed
+  history only;
+* a transaction that changed the history can not be prepared with
+  `PREPARE TRANSACTION`;
+* a password change waits for the end of a transaction that has already
+  changed the password of the same role, instead of failing with a
+  "tuple concurrently updated" error, so that it is checked against the
+  committed history.
+
+The functions `pg_password_history_reset()` and `pg_password_history_timestamp()`
+are not transactional, they change the history immediately.
+
+The password history size is set to 65535 records by default and can be adjusted using the `credcheck.history_max_size` configuration directive. Change of this GUC require a PostgreSQL restart, the entries of the history are kept; if the new size is lower than the number of entries the oldest ones are removed. When the history is full, the oldest password of the role that has the most entries is removed to save a new one and a message is written to the log. One record in the history takes 144 bytes, so the default is to allocate around 10 MB of additional shared memory for the password history.
 
 Two settings allow to control the behavior of this feature:
 
@@ -453,10 +558,8 @@ restrict new passwords from being chosen from this history:
 * If an account is restricted based on time elapsed, a new password cannot be chosen from passwords in the history that are newer than `password_reuse_interval` days. For example, if the password reuse interval is set to 365, a new password must not be among those previously chosen within the last year. 
 
 To be able to list the content of the history a view is provided in the database you have created
-the credcheck extension. The view is named `public.pg_password_history`. Only a superuser can see the content
-of this view or call the underlying `public.pg_password_history()` function, since the stored hashes, which
-include the current passwords, could be used to recover the passwords offline. On Greengage 7X, members of
-the `pg_read_all_stats` role can see the content of the view too.
+the credcheck extension. The view is named `public.pg_password_history`. This view is visible by the superusers and the members of `pg_read_all_stats` (`pg_monitor` included). The column `password_hash` is only shown to the superusers, it is NULL for the others: these hashes are much easier to break than the passwords stored in `pg_authid`.
+Only a superuser or a member of `pg_read_all_stats` can call the underlying `public.pg_password_history()` function, even if it is granted to another role. Greengage 6X doesn't have the `pg_read_all_stats` role, so only a superuser can see the content of the view there.
 
 A superuser can also reset the content of the password history by calling a function named `public.pg_password_history_reset()`. If it is called without an argument, all the passwords history will be cleared. To only remove the records registered for a single user, just pass his name as parameter. This function returns the number of records removed from the history.
 
@@ -532,7 +635,7 @@ The credcheck extension adds the "Authentication failure ban" feature in release
 
 All users authentication failures are registered in shared memory with the timestamps of when the user have been banned. The authentication failures history is saved into memory only, that mean that the history is lost at PostgreSQL restart. I have not seen the interest to restore the cache at startup
 
-The authentication failure cache size is set to 1024 records by default and can be adjusted using the `credcheck.auth_failure_cache_size` configuration directive. Change of this GUC require a PostgreSQL restart.
+The authentication failure cache size is set to 1024 records by default and can be adjusted using the `credcheck.auth_failure_cache_size` configuration directive. Change of this GUC require a PostgreSQL restart. When the cache is full, the entry of a role that is not banned is removed to record the failure of another role: the oldest one among those with the lowest number of failures. The banned roles are never removed from the cache; if it only contains banned roles the failures of the other roles are not recorded and a message is written to the log.
 
 Two settings allow to control the behavior of this feature:
 
@@ -601,6 +704,73 @@ If you want to exclude some users from being banned, like application users for 
 
 This feature allow a pause on authentication failure. Setting `credcheck.auth_delay_ms` causes the server to pause for a given number of milliseconds before reporting authentication failure. This makes brute-force attacks on database passwords more difficult. 
 
+### [Login time restrictions](#login-time-restrictions)
+
+Logins can be refused during some hours of the day and/or on some days of the
+week, for example outside office hours or during the weekend. All roles are
+concerned except those listed in a dedicated whitelist.
+
+| Setting | Description | Example |
+|---------|-------------|---------|
+| `credcheck.login_denied_hours` | comma separated list of `HH:MM-HH:MM` time ranges during which logins are refused. The start of a range is included, the end is excluded, `24:00` is accepted as an end. A range can cross midnight. | `'20:00-07:00, 12:30-13:30'` |
+| `credcheck.login_denied_days` | comma separated list of week days during which logins are refused: `mon`, `tue`, `wed`, `thu`, `fri`, `sat`, `sun` (or the full English day names, case insensitive). Ranges like `mon-fri` are accepted and can wrap around the end of the week, e.g. `fri-mon`. | `'sat,sun'` |
+| `credcheck.whitelist_login_time` | comma separated list of roles that are never refused by these rules. | `'postgres,backup'` |
+
+The two rules are independent: a login is refused when the current day is
+denied **or** when the current time falls in one of the denied ranges. An
+empty value, the default, disables the rule. For example, to refuse logins
+from 8pm to 7am and the whole weekend, except for the `postgres` and
+`backup` roles:
+```
+credcheck.login_denied_hours = '20:00-07:00'
+credcheck.login_denied_days = 'sat,sun'
+credcheck.whitelist_login_time = 'postgres,backup'
+```
+
+These settings can only be set in `postgresql.conf` (or with `ALTER SYSTEM`)
+and take effect on configuration reload. They cannot be set per role or per
+database (`ALTER ROLE ... SET`) because such settings are applied after
+authentication. An invalid value is rejected at reload time.
+
+The check is done once the user has been successfully authenticated, so a
+client that fails to authenticate gets the usual authentication error and
+learns nothing about the policy. A refused login reports:
+```
+FATAL:  rejecting connection, user 'alice' is not allowed to connect at this time
+```
+and the server log explains which rule matched, for example
+`DETAIL:  Logins are denied on sat by credcheck.login_denied_days.`.
+A refused login is neither counted as an authentication failure by
+`credcheck.max_auth_failure` nor does it reset the failure counter, and it is
+not recorded in the last login history.
+
+Notes:
+
+- Replication connections (physical and logical walsenders) are **never**
+  refused, whatever the role, so standbys and logical replication
+  subscribers keep working during the denied periods. Be aware that a logical
+  replication connection (`replication=database`) also accepts regular SQL
+  queries, logical replication subscribers need it. A role having the
+  `REPLICATION` attribute, and allowed by a `replication` line of
+  `pg_hba.conf`, can therefore run SQL during a denied period through such a
+  connection. Grant `REPLICATION` only to dedicated replication roles and
+  restrict the `replication` entries of `pg_hba.conf` accordingly.
+- The current day and time are evaluated in the server timezone, the
+  `timezone` setting of the PostgreSQL configuration; the timezone sent by the
+  client is not taken into account. Make sure it matches the timezone the
+  policy is expressed in, daylight saving time changes included.
+- There is no implicit exception for superusers: add them to
+  `credcheck.whitelist_login_time` if they must always be able to connect.
+  If all superusers are excluded from the whitelist, nobody can connect to
+  change the setting during a denied period, except through a replication
+  connection; you will have to edit the configuration file and reload.
+- Only new logins are checked: sessions already opened when a denied period
+  starts are not terminated.
+- With a connection pooler such as PgBouncer, the check applies when the pooler
+  opens a server connection. A client served by an already opened server
+  connection is not checked; limit `server_lifetime` and
+  `server_idle_timeout` in the pooler if this matters.
+
 ### [Force password change](#force-password-change)
 
 This feature allow to force the users to change their password after account creation. This behavior is enabled by setting `credcheck.password_change_first_login` to `true`. For example:
@@ -627,6 +797,9 @@ test=> SELECT count(1) FROM pg_stat_activity;
      6
 (1 row)
 ```
+The new password must be different from the current one. Use the
+[password reuse policy](#password-reuse-policy) to also reject older passwords.
+
 You can also force any user to change his password at any time using:
 ```
 ALTER USER user1 SET credcheck_internal.force_change_password = true;
@@ -676,6 +849,7 @@ END;
 $$
 LANGUAGE plpgsql
 SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
 ;
 
 -- trigger definition
@@ -685,6 +859,63 @@ CREATE EVENT TRIGGER valid_until_warning
 ALTER EVENT TRIGGER valid_until_warning ENABLE ALWAYS;
 ```
 This DDL is also provided in the separated file `event_trigger.sql`.
+
+The `SET search_path` clause is mandatory: the function is executed with the
+privileges of the superuser that created it at each connection, without it a
+user able to create a function in any schema can become superuser. If you have
+installed a previous version of this function without this clause, execute
+`event_trigger.sql` again in all databases, template databases included, or:
+```
+ALTER FUNCTION warning_valid_until() SET search_path = pg_catalog, pg_temp;
+```
+
+### [Password masking in logs](#password-masking-in-logs)
+
+When `credcheck.no_password_logging` is enabled (the default), credcheck masks
+passwords in the messages sent to the server log (statements logged by
+`log_statement` or `log_min_duration_statement`, the `STATEMENT:` line of an
+error, error details and context) and in the `query` column of `pg_lastlog`
+(the latter always, whatever the value of `credcheck.no_password_logging`).
+Each character of the secret is replaced by a dot, for example:
+
+```
+LOG:  statement: CREATE ROLE alice LOGIN PASSWORD '............';
+```
+
+The text is scanned as SQL, so comments, quoted identifiers and ordinary data
+are not affected, and the following are masked:
+
+- the value of a `PASSWORD` clause written as a string literal (`'...'`,
+  `E'...'`) or a dollar-quoted string (`$tag$...$tag$`), which also covers
+  FDW options such as `OPTIONS (password '...')` or `sslpassword`. The erroneous form
+  `PASSWORD = '...'`, rejected by PostgreSQL but logged, is masked too;
+- the same clauses inside the body of a `DO` block, a routine body or any other
+  string literal or dollar-quoted string that contains the word `password`;
+- every literal argument of `pg_check_password()`, and named arguments called
+  `password` (`password => '...'`);
+- the bind parameters logged for a statement that calls `pg_check_password()`.
+
+The text of the utility statements is also masked for the extensions that keep
+it, like `pg_stat_statements`. With `pg_stat_statements.track = 'all'` this only
+works for the statements executed by a function or a `DO` block when credcheck is
+loaded last: `shared_preload_libraries = 'pg_stat_statements,credcheck'`.
+
+Masking can only work on the text of the statement. It can not detect a
+password that is not written as the value of one of these constructs, for
+example:
+
+- a password given to a misspelled option (`PASSWORG '...'`), which is
+  rejected and logged as is;
+- a password passed to a user-defined function that wraps `pg_check_password()`
+  or that executes `ALTER ROLE`;
+- a password stored in a variable and used later, for example in a `DO` block
+  that builds the `CREATE ROLE` command with `format()`;
+- a password in a connection string, such as `dblink_connect('... password=...')`.
+
+The only way to never have a clear text password in a statement is to send it
+already encrypted, as psql's `\password` command does. Note that credcheck
+rejects an encrypted password unless `credcheck.encrypted_password_allowed` is
+enabled, and can not apply the password checks to it.
 
 ### [Limitations](#limitations)
 
