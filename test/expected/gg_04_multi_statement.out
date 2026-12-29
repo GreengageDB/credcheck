@@ -104,6 +104,6 @@ DROP USER credtest_first_do;
 SELECT pg_password_history_reset();
  pg_password_history_reset 
 ---------------------------
-                         1
+                         0
 (1 row)
 

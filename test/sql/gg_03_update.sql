@@ -11,13 +11,15 @@ SELECT extversion = (SELECT default_version FROM pg_available_extensions
 SELECT proname, proexeclocation IN ('m', 'c') AS on_coordinator FROM pg_proc
   WHERE proname IN ('pg_password_history', 'pg_banned_role') ORDER BY proname;
 -- The updated extension has the same objects as a freshly created one, with
--- the same privileges and execution locations
+-- the same privileges, execution locations, result types and view definitions
 CREATE TEMP VIEW cc_objects AS
   SELECT pg_describe_object(classid, objid, objsubid)
       || coalesce(' ' || (SELECT coalesce(proacl::text, '') || ' '
-                              || proexeclocation FROM pg_proc
+                              || proexeclocation || ' '
+                              || pg_get_function_result(oid) FROM pg_proc
                           WHERE classid = 'pg_proc'::regclass AND oid = objid), '')
-      || coalesce(' ' || (SELECT coalesce(relacl::text, '') FROM pg_class
+      || coalesce(' ' || (SELECT coalesce(relacl::text, '') || ' '
+                              || pg_get_viewdef(oid) FROM pg_class
                           WHERE classid = 'pg_class'::regclass AND oid = objid), '')
       AS obj
   FROM pg_depend

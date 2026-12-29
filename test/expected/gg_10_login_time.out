@@ -1,0 +1,41 @@
+-- The login time restrictions are checked upstream by a TAP test only, so
+-- check here how they work on Greengage: the logins are refused by the
+-- coordinator, a session opened before goes on and still gets its connections
+-- to segments and its entry db QE, and the whitelisted role, which the
+-- management utilities are run as, isn't refused.
+CREATE USER credtest_lt;
+CREATE TABLE lt_seg AS SELECT i FROM generate_series(1, 10) i DISTRIBUTED BY (i);
+GRANT SELECT ON lt_seg TO credtest_lt;
+SELECT current_user AS superuser \gset
+-- gpconfig quotes the value itself
+\c - credtest_lt
+-- Refuse the logins on all days
+\! psql -X -At -U credtest_lt -d postgres -c "SELECT 'not whitelisted'"
+psql: FATAL:  rejecting connection, user 'credtest_lt' is not allowed to connect at this time
+-- Any role can ask for a utility-mode connection, so it is refused as well.
+-- The option is gp_session_role on Greengage 6 and gp_role on Greengage 7.
+\! PGOPTIONS="-c $(psql -X -At -d postgres -c "SELECT CASE WHEN current_setting('server_version_num')::int < 120000 THEN 'gp_session_role' ELSE 'gp_role' END")=utility" psql -X -At -U credtest_lt -d postgres -c "SELECT 'utility mode'"
+psql: FATAL:  rejecting connection, user 'credtest_lt' is not allowed to connect at this time
+\! psql -X -At -d postgres -c "SELECT 'whitelisted'"
+whitelisted
+-- The session opened before connects to segments and starts its entry db QE
+-- only now
+SELECT count(*) FROM lt_seg;
+ count 
+-------
+    10
+(1 row)
+
+CREATE TEMP TABLE lt_entry AS SELECT relname FROM pg_class WHERE relname = 'lt_seg' DISTRIBUTED RANDOMLY;
+SELECT * FROM lt_entry;
+ relname 
+---------
+ lt_seg
+(1 row)
+
+-- The temporary table of a closed session is dropped when its backend exits,
+-- which can be after the role is dropped below, so drop it here.
+DROP TABLE lt_entry;
+\c - :superuser
+DROP TABLE lt_seg;
+DROP USER credtest_lt;

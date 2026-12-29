@@ -1,0 +1,169 @@
+LOAD 'credcheck';
+-- The superuser running the tests is not necessarily named postgres.
+SELECT current_user AS superuser \gset
+-- Greengage: let the roles of the test connect through the Unix socket
+SET credcheck.password_min_length = 8;
+--
+-- Issue #89: credcheck.disallow_change_password must only block a password
+-- change, not every ALTER ROLE.
+--
+CREATE USER issue89 PASSWORD 'Iss89PassWORD!';
+SET credcheck.disallow_change_password TO on;
+ALTER USER issue89 PASSWORD 'Iss89NewWORD!';          -- error
+ERROR:  you are not allowed to change password.
+ALTER USER issue89 PASSWORD NULL;                     -- error, also a change
+ERROR:  you are not allowed to change password.
+ALTER USER issue89 CONNECTION LIMIT 5;                -- allowed
+-- Greengage: BYPASSRLS appeared in Postgres 9.5
+ALTER USER issue89 CREATEDB;                          -- allowed
+SELECT rolconnlimit, rolcreatedb FROM pg_roles WHERE rolname = 'issue89';
+ rolconnlimit | rolcreatedb 
+--------------+-------------
+            5 | t
+(1 row)
+
+RESET credcheck.disallow_change_password;
+DROP USER issue89;
+--
+-- Issue #90: a forced password change must not be lifted by an ALTER ROLE on
+-- another role, nor by a password change that is rolled back.
+--
+SET credcheck.password_change_first_login = true;
+CREATE USER issue90 PASSWORD 'Iss90PassWORD!';
+RESET credcheck.password_change_first_login;
+CREATE USER issue90_other PASSWORD 'Iss90OtherWORD!';
+\c - issue90
+SELECT 1;                                             -- error, must change first
+ERROR:  you must change your password first.
+ALTER USER issue90_other PASSWORD 'Iss90Bypass1!';    -- error, not its own role
+ERROR:  you must change your password first.
+SELECT 1;                                             -- error, still forced
+ERROR:  you must change your password first.
+ALTER USER issue90 CONNECTION LIMIT 3;                -- error, not a password change
+ERROR:  you must change your password first.
+ALTER USER issue90 PASSWORD NULL;                     -- error, not a password change
+ERROR:  you must change your password first.
+BEGIN;
+ALTER USER issue90 PASSWORD 'Iss90Rolled1!';
+SELECT 1;                                             -- error, change not committed
+ERROR:  you must change your password first.
+ROLLBACK;
+SELECT 1;                                             -- error, change rolled back
+ERROR:  you must change your password first.
+BEGIN;
+SAVEPOINT s1;
+ALTER USER issue90 PASSWORD 'Iss90Rolled2!';
+ROLLBACK TO s1;
+COMMIT;
+SELECT 1;                                             -- error, rolled back to the savepoint
+ERROR:  you must change your password first.
+ALTER USER issue90 PASSWORD 'Iss90Changed1!';         -- the real change
+SELECT 1 AS after_password_change;
+ after_password_change 
+-----------------------
+                     1
+(1 row)
+
+\c - :superuser
+SELECT count(*) FROM pg_catalog.pg_db_role_setting
+  WHERE setrole = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'issue90')
+    AND 'credcheck_internal.force_change_password=true' = ANY(setconfig);
+ count 
+-------
+     0
+(1 row)
+
+DROP USER issue90;
+DROP USER issue90_other;
+--
+-- Issue #105: a forced password change must not be lifted by changing the
+-- password of a group role after SET ROLE.
+--
+SELECT current_user AS issue105_admin \gset
+SET credcheck.password_change_first_login = true;
+CREATE USER issue105 PASSWORD 'Iss105PassWORD!';
+RESET credcheck.password_change_first_login;
+CREATE ROLE issue105_group;
+GRANT issue105_group TO issue105;
+\c - issue105
+SET ROLE issue105_group;
+ALTER ROLE issue105_group PASSWORD 'Iss105Group1!';     -- error, not the login role
+ERROR:  you must change your password first.
+RESET ROLE;
+SELECT 1;                                             -- error, still forced
+ERROR:  you must change your password first.
+ALTER USER issue105 PASSWORD 'Iss105Changed1!';        -- the real change
+SELECT 1 AS after_password_change;
+ after_password_change 
+-----------------------
+                     1
+(1 row)
+
+\c - :issue105_admin
+DROP USER issue105;
+DROP ROLE issue105_group;
+--
+-- Issue #93: the password history must not be dropped by a DROP ROLE that
+-- fails, and must not be written by a CREATE/ALTER ROLE that fails.
+--
+SELECT pg_password_history_reset();
+ pg_password_history_reset 
+---------------------------
+                         0
+(1 row)
+
+CREATE USER issue93 PASSWORD 'Iss93PassWORD!';
+ALTER USER issue93 SET credcheck.password_reuse_history = 2;
+SET credcheck.password_reuse_history = 2;
+ALTER USER issue93 PASSWORD 'Iss93PassWORD!';         -- error, reuse
+CREATE USER issue93_victim PASSWORD 'Iss93Victim1!';
+\c - issue93
+ALTER USER issue93 PASSWORD 'Iss93PassWORD!';         -- error, reuse
+ERROR:  Cannot use this credential following the password reuse policy
+-- The wording of the permission errors depends on the PostgreSQL version:
+-- report only the SQLSTATE (42501, insufficient_privilege).
+DO $$ BEGIN DROP USER issue93;
+EXCEPTION WHEN OTHERS THEN RAISE NOTICE 'DROP USER: %', SQLSTATE; END $$;
+NOTICE:  DROP USER: 42501
+ALTER USER issue93 PASSWORD 'Iss93PassWORD!';         -- still an error
+ERROR:  Cannot use this credential following the password reuse policy
+-- failing statements on another role must not touch its history
+DO $$ BEGIN CREATE USER issue93_victim PASSWORD 'Iss93Poison1!';
+EXCEPTION WHEN OTHERS THEN RAISE NOTICE 'CREATE USER: %', SQLSTATE; END $$;
+NOTICE:  CREATE USER: 42501
+DO $$ BEGIN ALTER USER issue93_victim PASSWORD 'Iss93Poison2!';
+EXCEPTION WHEN OTHERS THEN RAISE NOTICE 'ALTER USER: %', SQLSTATE; END $$;
+NOTICE:  ALTER USER: 42501
+\c - :superuser
+SELECT rolename, count(*) FROM pg_password_history
+  WHERE rolename LIKE 'issue93%' GROUP BY rolename ORDER BY rolename;
+    rolename    | count 
+----------------+-------
+ issue93        |     1
+ issue93_victim |     1
+(2 rows)
+
+-- a failing DROP ROLE in a superuser session keeps the history too
+DROP USER issue93, does_not_exist;                    -- error, unknown role
+ERROR:  role "does_not_exist" does not exist
+SELECT count(*) FROM pg_password_history WHERE rolename = 'issue93';
+ count 
+-------
+     1
+(1 row)
+
+-- a successful DROP ROLE removes it
+DROP USER issue93;
+DROP USER issue93_victim;
+SELECT count(*) FROM pg_password_history WHERE rolename LIKE 'issue93%';
+ count 
+-------
+     0
+(1 row)
+
+SELECT pg_password_history_reset();
+ pg_password_history_reset 
+---------------------------
+                         0
+(1 row)
+
